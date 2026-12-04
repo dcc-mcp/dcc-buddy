@@ -4,6 +4,34 @@ Standalone cross-platform visual AI companion daemon & thin IPC SDK for **DCC-MC
 
 `dcc-buddy` decouples visual AI presence, swarm cursors, LiDAR scan feedback, and occlusion-safe overlay rendering from DCC host processes (Maya, Blender, Houdini, 3ds Max, Unreal, Photoshop, Chrome, etc.) and agent runtimes.
 
+## Install
+
+Install the official `dccmcp` CLI from the [dcc-mcp-cli repository](https://github.com/dcc-mcp/dcc-mcp-cli); `dcc-mcp-cli` remains as a compatibility command alias. The CLI is the standard path for enabling bundled DCC-MCP components, including the companion daemon and its thin client SDK.
+
+Linux and macOS:
+
+```bash
+curl -fL https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.sh -o install-cli.sh
+cat install-cli.sh
+sh ./install-cli.sh
+```
+
+Windows PowerShell:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/dcc-mcp/dcc-mcp-cli/main/scripts/install-cli.ps1 -OutFile .\install-cli.ps1
+Get-Content -Raw .\install-cli.ps1
+& .\install-cli.ps1
+```
+
+The installer places `dccmcp` on `PATH` and creates the `dcc-mcp-cli` compatibility alias beside it. To ensure the companion daemon on demand, use the CLI component flow described in [RFC-0002](docs/RFC-0002-product-distribution-and-cli.md):
+
+```bash
+dccmcp components ensure dcc-buddy
+```
+
+Run `dccmcp update` to keep the CLI on the current release. The daemon itself can also be built from source or started directly as described in [Using `dcc-buddy-daemon`](docs/USING-DAEMON.md).
+
 ## Architecture Highlights
 
 - **Single-Process Machine-Wide Daemon (`dcc-buddy-daemon`)**: Owns the OS transparent overlay surface, 60–120 FPS Voxy / custom-skin animation loop, particle FX, and audio cues in one isolated process.
