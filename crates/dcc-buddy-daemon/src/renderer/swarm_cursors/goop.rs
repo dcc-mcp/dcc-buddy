@@ -1647,6 +1647,80 @@ fn draw_signal_background_effects(
     skin: &SwarmSkinSpec,
     scale: f32,
 ) {
+    draw_activity_effect(canvas, c, node, scale);
+    draw_signal_aura(canvas, c, node, skin, scale);
+}
+
+/// Sustained activity visuals. Each draws only a few primitives per frame (no full-window
+/// fills), so cost stays well under 0.2 ms even with many agents.
+fn draw_activity_effect(canvas: &mut Canvas<'_>, c: &ActiveSwarmCursor, node: &CompanionNode, scale: f32) {
+    use dcc_buddy_protocol::skin::SwarmCursorEffect;
+    let op = node.opacity;
+    if op <= 0.02 {
+        return;
+    }
+    let (r, g, b) = c.rgb;
+    let t = c.elapsed_secs;
+    match c.activity {
+        SwarmCursorEffect::Scan => {
+            // Laser line sweeping down the window (1.4 s period) with a soft trailing glow,
+            // plus a thin beam connecting it to the agent so the source is obvious.
+            let w = canvas.width as f32;
+            let h = canvas.height as f32;
+            let phase = (t / 1.4).fract();
+            let eased = phase * phase * (3.0 - 2.0 * phase);
+            let y = 6.0 + eased * (h - 12.0);
+            let fade = (1.0 - (2.0 * phase - 1.0).powi(8)).clamp(0.0, 1.0) * op;
+            for k in 0..4 {
+                let dy = k as f32 * 5.0 * scale;
+                let a = (70.0 * fade / (1.0 + k as f32)) as u8;
+                canvas.draw_line(8.0, y - dy, w - 8.0, y - dy, 2.0 * scale, Rgba::new(r, g, b, a));
+            }
+            canvas.draw_line(8.0, y, w - 8.0, y, 1.6 * scale, Rgba::new(233, 246, 251, (230.0 * fade) as u8));
+            canvas.draw_line(node.cx, node.cy, node.cx, y, 1.0 * scale, Rgba::new(r, g, b, (90.0 * fade) as u8));
+            canvas.fill_circle(node.cx, y, 3.2 * scale, Rgba::new(233, 246, 251, (240.0 * fade) as u8));
+        }
+        SwarmCursorEffect::Seek => {
+            // Two expanding radar rings + three probes orbiting at different speeds.
+            for k in 0..2 {
+                let p = ((t / 1.6) + k as f32 * 0.5).fract();
+                let rad = node.r * (1.3 + 2.2 * p);
+                canvas.stroke_circle(node.cx, node.cy, rad, 1.5 * scale, Rgba::new(r, g, b, (150.0 * (1.0 - p) * op) as u8));
+            }
+            for k in 0..3 {
+                let ang = t * (1.8 + 0.5 * k as f32) + k as f32 * 2.09;
+                let rad = node.r * (1.9 + 0.35 * k as f32);
+                canvas.fill_circle(
+                    node.cx + ang.cos() * rad,
+                    node.cy + ang.sin() * rad * 0.82,
+                    (2.6 - 0.4 * k as f32) * scale,
+                    Rgba::new(233, 246, 251, (220.0 * op) as u8),
+                );
+            }
+        }
+        SwarmCursorEffect::Assemble => {
+            // Voxels stream in from a ring and snap into the body, then restart (1.1 s).
+            for k in 0..6 {
+                let p = ((t / 1.1) + k as f32 / 6.0).fract();
+                let ang = k as f32 * std::f32::consts::TAU / 6.0 + t * 0.6;
+                let dist = node.r * (3.2 * (1.0 - p) + 0.9);
+                let s = (3.4 * (1.0 - p * 0.6)) * scale;
+                let x = node.cx + ang.cos() * dist;
+                let y = node.cy + ang.sin() * dist;
+                canvas.fill_round_rect(x - s, y - s, s * 2.0, s * 2.0, s * 0.4, Rgba::new(r, g, b, (220.0 * p * op) as u8));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_signal_aura(
+    canvas: &mut Canvas<'_>,
+    c: &ActiveSwarmCursor,
+    node: &CompanionNode,
+    skin: &SwarmSkinSpec,
+    scale: f32,
+) {
     let r = node.r;
     let op = node.opacity;
     match skin.effects.aura_style {

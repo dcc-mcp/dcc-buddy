@@ -1361,9 +1361,12 @@ impl NativeOverlayRenderer {
                 (SwarmCursorTool::RigAxis, SwarmCursorEffect::RubberBand)
             }
             None => match session.status {
-                BuddyStatus::Capture | BuddyStatus::Search => {
-                    (SwarmCursorTool::Inspect, SwarmCursorEffect::None)
-                }
+                // Screenshot / observation: a laser sweep runs across the window.
+                BuddyStatus::Capture => (SwarmCursorTool::Inspect, SwarmCursorEffect::Scan),
+                // Searching skills/tools/UI: radar rings + orbiting probes.
+                BuddyStatus::Search => (SwarmCursorTool::Inspect, SwarmCursorEffect::Seek),
+                // Loading a skill / connecting to an app: voxels assemble into the agent.
+                BuddyStatus::Connecting => (SwarmCursorTool::Pointer, SwarmCursorEffect::Assemble),
                 _ => (SwarmCursorTool::Pointer, SwarmCursorEffect::None),
             },
         };

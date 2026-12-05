@@ -115,6 +115,8 @@ pub(crate) struct ActiveSwarmCursor {
     pub merge_age: Option<f32>,
     /// `Some(slot)` when a helper sub-agent has no own target and should orbit its parent's work point.
     pub follow_slot: Option<u8>,
+    /// Sustained activity visual (`Scan` / `Seek` / `Assemble`) or `None`.
+    pub activity: SwarmCursorEffect,
 }
 
 #[derive(Debug)]
@@ -219,6 +221,14 @@ pub(crate) fn compute_header_dock_px(
     let y = (base_y_dip * dpi_scale).min((h * 0.22).max(18.0));
     let latch_y = (3.0 * dpi_scale).min(y * 0.4);
     ([f64::from(x), f64::from(y)], [x, latch_y])
+}
+
+/// Keep only the sustained activity visuals; one-shot effects are handled as pulses/trails.
+fn sustained_activity(effect: SwarmCursorEffect) -> SwarmCursorEffect {
+    match effect {
+        SwarmCursorEffect::Scan | SwarmCursorEffect::Seek | SwarmCursorEffect::Assemble => effect,
+        _ => SwarmCursorEffect::None,
+    }
 }
 
 /// Detect normalized top-header perch coordinates (`y <= 0.12 && x >= 0.60`) emitted by
@@ -515,6 +525,7 @@ impl SwarmSceneState {
         if let Some(cursor) = self.cursors.get_mut(&event.agent_id) {
             cursor.merge_age = None;
             cursor.follow_slot = follow_slot;
+            cursor.activity = sustained_activity(event.effect);
             cursor.name = name;
             if event.role.is_some() {
                 cursor.role = event.role;
@@ -763,6 +774,7 @@ impl SwarmSceneState {
                     hover_fade: 1.0,
                     merge_age: None,
                     follow_slot,
+                    activity: sustained_activity(event.effect),
                 },
             );
         }
