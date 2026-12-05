@@ -141,3 +141,24 @@ To transition existing `dcc-cua` overlay code into `dcc-buddy` without breaking 
    - Keep a thin compatibility wrapper in `dcc-cua` for one minor release cycle that auto-spawns `dcc-buddy-daemon` if installed, then deprecate the legacy embedded renderer.
 4. **Phase 4 — `dcc-mcp-obs` & Multi-DCC Showcase**:
    - Enable native privacy-blur spotlight and multi-agent swarm recording presets shared across Maya, Blender, Houdini, 3ds Max, and browser tabs.
+
+## Window Z-Order, Multi-Lead Hierarchy & Keepalive Invariants (v0.2.3+)
+
+1. **Target-Scoped Z-Order & Occlusion Sync**:
+   - Companion overlays (`DCC Buddy Overlay`) MUST NOT force `WS_EX_TOPMOST` when attached to normal non-topmost DCC windows.
+   - Each overlay HWND tracks its exact `target_hwnd`'s Z-band (`HWND_NOTOPMOST` vs `HWND_TOPMOST`) and positions itself immediately above `target_hwnd` (`GW_HWNDPREV`), hiding automatically when `target_hwnd` is minimized, hidden, or DWM-cloaked (`DWMWA_CLOAKED`), and allowing any foreground window brought in front of the DCC application to naturally occlude the overlay via DWM.
+2. **Per-Window Lead Coalescing + Multi-DCC Parallel Leads**:
+   - Each distinct DCC window (`hwnd`) supports its own independent `Lead` companion (`voxy-primary-<hwnd>`), allowing concurrent multi-DCC workflows (e.g. Blender + Maya active simultaneously) to display parallel Lead companions alongside their active specialist sub-agents (`model`, `rig`, `anim`, `lookdev`, etc.).
+   - Multiple low-level producers (`dcc-mcp-gateway`, `dccmcp` CLI, `dcc-cua`, per-DCC sidecars) targeting the *same* `hwnd` coalesce into that window's single Lead companion so duplicate Mother bodies never stack on one window.
+   - When tasks finish (`Done` -> 2.4 s celebration -> `Idle`), specialist sub-agents merge back in, the 4-edge breathing frame turns off, floating status pills hide, inactive background windows clear immediately, and only the single focused/most-recent window retains a quiet pill-free resting companion perched in its top header strip.
+3. **Maximized-Window Ergonomics & Live Human-Pointer Dodge**:
+   - **DWM Visible Work-Area Clamping**: On Windows, target bounds use `DWMWA_EXTENDED_FRAME_BOUNDS` intersected with `MONITORINFO::rcWork` when `IsZoomed(hwnd)` is active, preventing `-8 px` off-screen border clipping, taskbar overlap, and multi-monitor bleed.
+   - **DPI-Safe Header Dock Slots**: Header perches (`compute_header_dock_px`) use DPI-scaled pixel offsets from the top-right edge (`216 DIP` maximized / `172 DIP` windowed, `y = 20..28 DIP`) rather than proportional window fractions, clearing Windows `— □ ×` caption controls and DCC workspace switchers without drifting over Shelf, Outliner, or Attribute/Channel panels on 2K/4K maximized windows. Non-pointing sub-agents fan horizontally along header slots instead of blocking `(0.5, 0.5)` viewport center.
+   - **Slim Maximized Chrome**: Maximized/fullscreen windows automatically switch from the `26 DIP` windowed frame to a subtle `9 DIP` micro-glow at `55%` alpha and apply a `0.85x` companion scale damper.
+   - **60 fps Human-Pointer Ghost-Fade & Soft Dodge**: Whenever the user's physical OS cursor approaches within `108 DIP` of a companion or pill, `step_interactive` smoothly fades its opacity down to `18%` translucent glass and gently shifts header-docked companions `±30 DIP` aside so underlying DCC buttons and menus remain 100% legible and clickable.
+4. **Zero-Console Windows GUI Subsystem**:
+   - `dcc-buddy-daemon.exe` compiles with `#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]` (attaching to a parent console only for explicit `--help`/`--version`/`manifest`/`status` invocations), and all daemon spawners pass `CREATE_NO_WINDOW` (`0x0800_0000`) so background startup never flashes a `conhost.exe` or `WindowsTerminal.exe` window.
+5. **Guardian Supervisor & Self-Healing Client Keepalive**:
+   - `dcc-buddy ensure` idempotently verifies or launches `dcc-buddy-daemon --guardian` on interactive desktops (skipping headless CI / Session 0).
+   - `--guardian` supervises the overlay worker with 2 s `Ping` heartbeats, exponential restart backoff (`250 ms .. 5 s`), and a `5 crashes / 60 s` circuit breaker.
+   - `BuddyClient` retains a non-blocking throttled (`2 s` cooldown) background reconnect + auto-ensure state so producers started *before* the daemon (or across daemon restarts) self-heal automatically without blocking DCC UI threads.

@@ -234,6 +234,25 @@ pub enum LockAcquisition {
     Adopted(PongAck),
 }
 
+pub fn guardian_lock_path_for_endpoint(endpoint: &str) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in endpoint.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    resolve_runtime_dir().join(format!("buddy-guardian-{hash:016x}.lock"))
+}
+
+pub fn try_acquire_guardian_lock(endpoint: &str) -> Option<InstanceLockGuard> {
+    let lock_path = guardian_lock_path_for_endpoint(endpoint);
+    let file = try_open_exclusive_lock(&lock_path).ok()?;
+    Some(InstanceLockGuard {
+        _file: file,
+        lock_path,
+        endpoint_to_cleanup: None,
+    })
+}
+
 pub fn lock_path_for_endpoint(endpoint: &str) -> PathBuf {
     let default_expanded = dcc_buddy_protocol::resolve_endpoint();
     if endpoint == DEFAULT_ENDPOINT || endpoint == default_expanded {

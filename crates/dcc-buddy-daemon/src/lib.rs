@@ -18,7 +18,10 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::http::{DiscoveryFileGuard, bind_http, discovery_path_for_endpoint, serve_http};
-use crate::ipc::{DAEMON_VERSION, DaemonCore, LockAcquisition, acquire_or_adopt, serve_ipc};
+use crate::ipc::{
+    DAEMON_VERSION, DaemonCore, LockAcquisition, acquire_or_adopt, serve_ipc,
+    try_acquire_guardian_lock,
+};
 use crate::renderer::{HeadlessRenderer, NativeOverlayRenderer, OverlayRenderer};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +30,19 @@ pub struct DaemonOptions {
     pub http_addr: String,
     pub stdio: bool,
     pub headless: bool,
+    pub capture_visible: bool,
+    pub guardian: bool,
     pub skin: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnsureOptions {
+    pub endpoint: String,
+    pub http_addr: String,
+    pub skin: Option<String>,
+    pub capture_visible: bool,
+    pub guardian: bool,
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +70,7 @@ pub enum CliCommand {
     Help,
     Manifest,
     Daemon(DaemonOptions),
+    Ensure(EnsureOptions),
     Status(StatusOptions),
     Emit(EmitOptions),
 }
@@ -145,6 +161,8 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(
                 http_addr: default_http_addr(),
                 stdio: false,
                 headless: false,
+                capture_visible: env_flag_truthy("DCC_BUDDY_CAPTURE_VISIBLE"),
+                guardian: env_flag_truthy("DCC_BUDDY_GUARDIAN"),
                 skin: None,
             }));
         }
@@ -156,13 +174,14 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(
         "-V" | "--version" => return Ok(CliCommand::Version),
         "-h" | "--help" | "help" => return Ok(CliCommand::Help),
         "manifest" => return Ok(CliCommand::Manifest),
-        "daemon" | "status" | "emit" => (first, &raw[1..]),
+        "daemon" | "ensure" | "status" | "emit" => (first, &raw[1..]),
         _ if default_to_daemon => ("daemon", &raw[..]),
         other => return Err(format!("unknown subcommand or flag: {other}")),
     };
 
     match subcmd {
         "daemon" => parse_daemon_opts(rest),
+        "ensure" => parse_ensure_opts(rest),
         "status" => parse_status_opts(rest),
         "emit" => parse_emit_opts(rest),
         _ => unreachable!(),
@@ -181,6 +200,8 @@ fn parse_daemon_opts(args: &[String]) -> Result<CliCommand, String> {
         http_addr: default_http_addr(),
         stdio: false,
         headless: false,
+        capture_visible: env_flag_truthy("DCC_BUDDY_CAPTURE_VISIBLE"),
+        guardian: env_flag_truthy("DCC_BUDDY_GUARDIAN"),
         skin: None,
     };
     let mut iter = args.iter();
@@ -190,6 +211,9 @@ fn parse_daemon_opts(args: &[String]) -> Result<CliCommand, String> {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--stdio" => opts.stdio = true,
             "--headless" => opts.headless = true,
+            "--capture-visible" => opts.capture_visible = true,
+            "--guardian" => opts.guardian = true,
+            "--no-guardian" => opts.guardian = false,
             "--endpoint" => opts.endpoint = take_opt_val(&mut iter, "--endpoint")?,
             "--http-addr" => opts.http_addr = take_opt_val(&mut iter, "--http-addr")?,
             "--skin" => opts.skin = Some(take_opt_val(&mut iter, "--skin")?),
@@ -207,6 +231,42 @@ fn parse_daemon_opts(args: &[String]) -> Result<CliCommand, String> {
         }
     }
     Ok(CliCommand::Daemon(opts))
+}
+
+fn parse_ensure_opts(args: &[String]) -> Result<CliCommand, String> {
+    let mut opts = EnsureOptions {
+        endpoint: resolve_endpoint(),
+        http_addr: default_http_addr(),
+        skin: None,
+        capture_visible: env_flag_truthy("DCC_BUDDY_CAPTURE_VISIBLE"),
+        guardian: true,
+        json: false,
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--json" => opts.json = true,
+            "--capture-visible" => opts.capture_visible = true,
+            "--guardian" => opts.guardian = true,
+            "--no-guardian" => opts.guardian = false,
+            "--endpoint" => opts.endpoint = take_opt_val(&mut iter, "--endpoint")?,
+            "--http-addr" => opts.http_addr = take_opt_val(&mut iter, "--http-addr")?,
+            "--skin" => opts.skin = Some(take_opt_val(&mut iter, "--skin")?),
+            other => {
+                if let Some(v) = other.strip_prefix("--endpoint=") {
+                    opts.endpoint = v.to_owned();
+                } else if let Some(v) = other.strip_prefix("--http-addr=") {
+                    opts.http_addr = v.to_owned();
+                } else if let Some(v) = other.strip_prefix("--skin=") {
+                    opts.skin = Some(v.to_owned());
+                } else {
+                    return Err(format!("unknown argument for ensure: {other}"));
+                }
+            }
+        }
+    }
+    Ok(CliCommand::Ensure(opts))
 }
 
 fn parse_status_opts(args: &[String]) -> Result<CliCommand, String> {
@@ -343,6 +403,7 @@ pub fn run_cli(bin_name: &str, default_to_daemon: bool) -> i32 {
             0
         }
         CliCommand::Status(opts) => run_status(opts),
+        CliCommand::Ensure(opts) => run_ensure(opts),
         CliCommand::Emit(opts) => run_emit(opts),
         CliCommand::Daemon(opts) => {
             if opts.stdio {
@@ -350,13 +411,19 @@ pub fn run_cli(bin_name: &str, default_to_daemon: bool) -> i32 {
                     if should_use_headless_renderer(opts.headless) {
                         Arc::new(HeadlessRenderer::new())
                     } else {
-                        Arc::new(NativeOverlayRenderer::new(opts.skin.as_deref()))
+                        Arc::new(NativeOverlayRenderer::with_options(
+                            opts.skin.as_deref(),
+                            opts.capture_visible,
+                        ))
                     };
                 if let Err(err) = run_stdio_loop(DaemonCore::new(renderer)) {
                     eprintln!("{bin_name}: stdio loop error: {err}");
                     return 1;
                 }
                 return 0;
+            }
+            if opts.guardian {
+                return run_guardian_supervisor(opts, bin_name);
             }
             run_daemon(opts, bin_name)
         }
@@ -367,7 +434,8 @@ fn print_help(bin_name: &str) {
     println!(
         "{bin_name} {DAEMON_VERSION}\n\n\
         USAGE:\n    \
-        {bin_name} daemon [--endpoint <PATH>] [--http-addr <ADDR>] [--stdio] [--headless] [--skin <SPEC>]\n    \
+        {bin_name} daemon [--endpoint <PATH>] [--http-addr <ADDR>] [--stdio] [--headless] [--capture-visible] [--guardian] [--skin <SPEC>]\n    \
+        {bin_name} ensure [--endpoint <PATH>] [--http-addr <ADDR>] [--capture-visible] [--no-guardian] [--skin <SPEC>] [--json]\n    \
         {bin_name} status [--endpoint <PATH>] [--http-addr <ADDR>] [--json]\n    \
         {bin_name} emit [--endpoint <PATH>] (--json <FRAME> | --status <STATUS> --session <ID> [--role <ROLE>] [--detail <TEXT>] [--progress <0..1>] [--label <LABEL>])\n    \
         {bin_name} manifest\n    \
@@ -510,6 +578,289 @@ fn run_emit(opts: EmitOptions) -> i32 {
     0
 }
 
+fn configure_detached_no_window(cmd: &mut std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        unsafe extern "system" {
+            fn GetStdHandle(nStdHandle: u32) -> *mut core::ffi::c_void;
+            fn SetHandleInformation(
+                hObject: *mut core::ffi::c_void,
+                dwMask: u32,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        // Clear HANDLE_FLAG_INHERIT on our own stdio handles before CreateProcessW so
+        // callers capturing `dcc-buddy ensure --json` via pipes never block on EOF!
+        unsafe {
+            for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = GetStdHandle(kind);
+                if !h.is_null() && h != (-1isize as *mut core::ffi::c_void) {
+                    let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn resolve_daemon_binary_path() -> std::path::PathBuf {
+    if let Ok(explicit) = std::env::var("DCC_BUDDY_DAEMON_BIN") {
+        let p = std::path::PathBuf::from(explicit.trim());
+        if p.exists() {
+            return p;
+        }
+    }
+    let bin_name = if cfg!(windows) {
+        "dcc-buddy-daemon.exe"
+    } else {
+        "dcc-buddy-daemon"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("dcc-buddy-daemon"))
+        {
+            return exe;
+        }
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    std::path::PathBuf::from(bin_name)
+}
+
+fn run_ensure(opts: EnsureOptions) -> i32 {
+    if should_use_headless_renderer(false) {
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "running": false,
+                    "skipped_headless": true,
+                    "endpoint": opts.endpoint,
+                }))
+                .unwrap()
+            );
+        }
+        return 0;
+    }
+
+    let existing = BuddyClient::try_connect_to(&opts.endpoint);
+    if existing.is_connected()
+        && let Some(pong) = existing.ping_default()
+    {
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "running": true,
+                    "adopted": true,
+                    "pid": pong.pid,
+                    "version": pong.version,
+                    "http_addr": pong.http_addr,
+                    "endpoint": opts.endpoint,
+                }))
+                .unwrap()
+            );
+        }
+        return 0;
+    }
+
+    let daemon_bin = resolve_daemon_binary_path();
+    let mut cmd = std::process::Command::new(&daemon_bin);
+    cmd.arg("daemon")
+        .arg("--endpoint")
+        .arg(&opts.endpoint)
+        .arg("--http-addr")
+        .arg(&opts.http_addr);
+    if opts.guardian {
+        cmd.arg("--guardian");
+    }
+    if opts.capture_visible {
+        cmd.arg("--capture-visible");
+    }
+    if let Some(ref skin) = opts.skin {
+        cmd.arg("--skin").arg(skin);
+    }
+    configure_detached_no_window(&mut cmd);
+
+    if let Err(err) = cmd.spawn() {
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "running": false,
+                    "error": err.to_string(),
+                    "endpoint": opts.endpoint,
+                }))
+                .unwrap()
+            );
+        } else {
+            eprintln!("dcc-buddy ensure: failed to spawn {}: {err}", daemon_bin.display());
+        }
+        return 1;
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(2_000);
+    while std::time::Instant::now() < deadline {
+        let probe = BuddyClient::try_connect_to(&opts.endpoint);
+        if probe.is_connected()
+            && let Some(pong) = probe.ping(Duration::from_millis(120))
+        {
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "running": true,
+                        "adopted": false,
+                        "pid": pong.pid,
+                        "version": pong.version,
+                        "http_addr": pong.http_addr,
+                        "endpoint": opts.endpoint,
+                    }))
+                    .unwrap()
+                );
+            }
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "running": false,
+                "error": "timed out waiting for daemon ping",
+                "endpoint": opts.endpoint,
+            }))
+            .unwrap()
+        );
+    }
+    1
+}
+
+/// Guardian watchdog supervisor (`--guardian`): keeps `dcc-buddy-daemon` alive
+/// with periodic `Ping` health checks, exponential restart backoff, and a
+/// crash-loop circuit breaker (stops after 5 rapid failures within 60 seconds).
+fn run_guardian_supervisor(opts: DaemonOptions, bin_name: &str) -> i32 {
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+    const MAX_MISSED_PINGS: u32 = 3;
+    const CIRCUIT_BREAKER_WINDOW: Duration = Duration::from_secs(60);
+    const CIRCUIT_BREAKER_MAX_CRASHES: usize = 5;
+
+    let Some(_guardian_lock) = try_acquire_guardian_lock(&opts.endpoint) else {
+        // Another guardian is already supervising this endpoint.
+        return 0;
+    };
+
+    let daemon_bin = resolve_daemon_binary_path();
+    let mut crash_timestamps: std::collections::VecDeque<std::time::Instant> =
+        std::collections::VecDeque::new();
+    let mut backoff_ms: u64 = 250;
+
+    loop {
+        if env_flag_truthy(dcc_buddy_protocol::ENV_DISABLE) {
+            return 0;
+        }
+
+        // If an external daemon instance is already healthy on this endpoint, monitor it.
+        let probe = BuddyClient::try_connect_to(&opts.endpoint);
+        if probe.is_connected() && probe.ping(Duration::from_millis(200)).is_some() {
+            std::thread::sleep(HEARTBEAT_INTERVAL);
+            continue;
+        }
+
+        // Circuit breaker check before spawning a new worker
+        let now = std::time::Instant::now();
+        while let Some(&front) = crash_timestamps.front() {
+            if now.saturating_duration_since(front) > CIRCUIT_BREAKER_WINDOW {
+                crash_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if crash_timestamps.len() >= CIRCUIT_BREAKER_MAX_CRASHES {
+            eprintln!(
+                "{bin_name}: guardian circuit breaker tripped ({CIRCUIT_BREAKER_MAX_CRASHES} crashes in 60s); stopping supervisor"
+            );
+            return 1;
+        }
+
+        let mut cmd = std::process::Command::new(&daemon_bin);
+        cmd.arg("daemon")
+            .arg("--no-guardian")
+            .arg("--endpoint")
+            .arg(&opts.endpoint)
+            .arg("--http-addr")
+            .arg(&opts.http_addr);
+        if opts.headless {
+            cmd.arg("--headless");
+        }
+        if opts.capture_visible {
+            cmd.arg("--capture-visible");
+        }
+        if let Some(ref skin) = opts.skin {
+            cmd.arg("--skin").arg(skin);
+        }
+        configure_detached_no_window(&mut cmd);
+
+        let started_at = std::time::Instant::now();
+        let Ok(mut child) = cmd.spawn() else {
+            crash_timestamps.push_back(std::time::Instant::now());
+            std::thread::sleep(Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(5_000);
+            continue;
+        };
+
+        // Wait briefly for worker startup before heartbeat polling
+        std::thread::sleep(Duration::from_millis(350));
+        let mut missed_pings: u32 = 0;
+
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                if status.success() {
+                    return 0;
+                }
+                break;
+            }
+
+            let hc = BuddyClient::try_connect_to(&opts.endpoint);
+            if hc.is_connected() && hc.ping(Duration::from_millis(250)).is_some() {
+                missed_pings = 0;
+                if started_at.elapsed() >= Duration::from_secs(15) {
+                    backoff_ms = 250;
+                }
+            } else {
+                missed_pings += 1;
+                if missed_pings >= MAX_MISSED_PINGS {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+            std::thread::sleep(HEARTBEAT_INTERVAL);
+        }
+
+        crash_timestamps.push_back(std::time::Instant::now());
+        std::thread::sleep(Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms * 2).min(5_000);
+    }
+}
+
 fn run_daemon(opts: DaemonOptions, bin_name: &str) -> i32 {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -556,7 +907,10 @@ fn run_daemon(opts: DaemonOptions, bin_name: &str) -> i32 {
     let renderer: Arc<dyn OverlayRenderer> = if use_headless {
         Arc::new(HeadlessRenderer::new())
     } else {
-        Arc::new(NativeOverlayRenderer::new(opts.skin.as_deref()))
+        Arc::new(NativeOverlayRenderer::with_options(
+            opts.skin.as_deref(),
+            opts.capture_visible,
+        ))
     };
     let core = DaemonCore::new(renderer);
 
@@ -674,6 +1028,8 @@ mod tests {
                 http_addr: "127.0.0.1:0".into(),
                 stdio: false,
                 headless: true,
+                capture_visible: false,
+                guardian: false,
                 skin: Some("voxy".into()),
             })
         );

@@ -9,6 +9,10 @@ use dcc_buddy_protocol::{
     TargetRef, TimestampedBuddyEvent, YieldOverlayRequest,
 };
 
+/// Default fail-safe timeout (ms) for active statuses (`Busy`/`Capture`/`Search`/`Connecting`)
+/// that never receive a terminal `Done`/`Failed`/`SessionEnd` event.
+pub const DEFAULT_ACTIVE_STATUS_TTL_MS: u64 = 12_000;
+
 /// Configurable timing invariants for [`BuddyReducer`] (defaults match RFC-0002).
 #[derive(Debug, Clone, Copy)]
 pub struct ReducerConfig {
@@ -16,6 +20,7 @@ pub struct ReducerConfig {
     pub done_decay_ms: u64,
     pub failed_decay_ms: u64,
     pub interaction_ttl_ms: u64,
+    pub active_status_ttl_ms: u64,
     pub recent_events_capacity: usize,
 }
 
@@ -26,6 +31,7 @@ impl Default for ReducerConfig {
             done_decay_ms: DEFAULT_DONE_DECAY_MS,
             failed_decay_ms: DEFAULT_FAILED_DECAY_MS,
             interaction_ttl_ms: DEFAULT_INTERACTION_TTL_MS,
+            active_status_ttl_ms: DEFAULT_ACTIVE_STATUS_TTL_MS,
             recent_events_capacity: RECENT_EVENTS_CAPACITY,
         }
     }
@@ -209,15 +215,24 @@ impl BuddyReducer {
             changed = true;
         }
 
-        // 3. Decay Done (2.4 s) / Failed (6.0 s) and expire stuck Interactions (5.0 s).
+        // 3. Decay Done (2.4 s) / Failed (6.0 s), expire stuck active statuses, and expire stuck Interactions (5.0 s).
         for rec in self.sessions.values_mut() {
             if let Some(decay_at) = rec.decay_at_ms
                 && now_ms >= decay_at
             {
-                rec.snapshot.status = BuddyStatus::Idle;
-                rec.snapshot.progress = None;
-                rec.snapshot.updated_at_ms = decay_at;
+                reset_session_to_idle(&mut rec.snapshot, decay_at);
                 rec.decay_at_ms = None;
+                changed = true;
+            } else if rec.snapshot.status != BuddyStatus::Idle
+                && rec.decay_at_ms.is_none()
+                && self.config.active_status_ttl_ms > 0
+                && now_ms
+                    >= rec
+                        .snapshot
+                        .updated_at_ms
+                        .saturating_add(self.config.active_status_ttl_ms)
+            {
+                reset_session_to_idle(&mut rec.snapshot, now_ms);
                 changed = true;
             }
             if let Some(ref inter) = rec.snapshot.active_interaction
@@ -276,6 +291,8 @@ impl BuddyReducer {
                     existing.snapshot.parent = parent;
                     existing.snapshot.label = label;
                     existing.snapshot.dcc_type = dcc_type;
+                    reset_session_to_idle(&mut existing.snapshot, now_ms);
+                    existing.decay_at_ms = None;
                     if target.is_some() {
                         existing.snapshot.target = target;
                         sync_tracked_pid(existing, now_ms);
@@ -290,6 +307,8 @@ impl BuddyReducer {
                     queued.snapshot.parent = parent;
                     queued.snapshot.label = label;
                     queued.snapshot.dcc_type = dcc_type;
+                    reset_session_to_idle(&mut queued.snapshot, now_ms);
+                    queued.decay_at_ms = None;
                     if target.is_some() {
                         queued.snapshot.target = target;
                         sync_tracked_pid(queued, now_ms);
@@ -490,6 +509,16 @@ impl BuddyReducer {
                 last_pid_check_ms: now_ms,
             })
     }
+}
+
+fn reset_session_to_idle(snapshot: &mut SessionSnapshot, at_ms: u64) {
+    snapshot.status = BuddyStatus::Idle;
+    snapshot.progress = None;
+    snapshot.detail = None;
+    snapshot.orav_phase = None;
+    snapshot.orav_ok = None;
+    snapshot.active_interaction = None;
+    snapshot.updated_at_ms = at_ms;
 }
 
 fn apply_status_update(
@@ -910,5 +939,67 @@ mod tests {
             .find(|s| s.session == "maya-1")
             .unwrap();
         assert_eq!(maya.status, BuddyStatus::Search);
+    }
+
+    #[test]
+    fn done_decay_and_active_status_ttl_cleanly_reset_session_to_original_idle_state() {
+        let mut r = BuddyReducer::default();
+        r.apply_event(
+            BuddyEvent::SessionStart {
+                session: "lead-1".into(),
+                role: BuddyRole::Lead,
+                parent: None,
+                label: "Maya".into(),
+                dcc_type: Some("maya".into()),
+                target: None,
+            },
+            100,
+        );
+        r.apply_event(
+            BuddyEvent::Orav {
+                session: "lead-1".into(),
+                phase: dcc_buddy_protocol::OravPhase::Verify,
+                ok: Some(true),
+                detail: Some("Verified mesh".into()),
+                target: None,
+            },
+            120,
+        );
+        r.apply_event(
+            BuddyEvent::Status {
+                session: "lead-1".into(),
+                status: BuddyStatus::Done,
+                detail: Some("Completed".into()),
+                progress: Some(1.0),
+                target: None,
+            },
+            130,
+        );
+        assert!(r.tick(130 + DEFAULT_DONE_DECAY_MS));
+        let s = &r.snapshot(130 + DEFAULT_DONE_DECAY_MS, None).sessions[0];
+        assert_eq!(s.status, BuddyStatus::Idle);
+        assert_eq!(s.detail, None);
+        assert_eq!(s.progress, None);
+        assert_eq!(s.orav_phase, None);
+        assert_eq!(s.orav_ok, None);
+
+        // Stuck Busy without terminal event resets after DEFAULT_ACTIVE_STATUS_TTL_MS
+        r.apply_event(
+            BuddyEvent::Status {
+                session: "lead-1".into(),
+                status: BuddyStatus::Busy,
+                detail: Some("Long orphan op".into()),
+                progress: Some(0.4),
+                target: None,
+            },
+            5_000,
+        );
+        assert!(r.tick(5_000 + DEFAULT_ACTIVE_STATUS_TTL_MS));
+        let s2 = &r
+            .snapshot(5_000 + DEFAULT_ACTIVE_STATUS_TTL_MS, None)
+            .sessions[0];
+        assert_eq!(s2.status, BuddyStatus::Idle);
+        assert_eq!(s2.detail, None);
+        assert_eq!(s2.progress, None);
     }
 }

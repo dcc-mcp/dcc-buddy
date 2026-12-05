@@ -1993,6 +1993,12 @@ pub enum SwarmCursorEffect {
     Trail,
     RubberBand,
     KeyCombo,
+    /// Sustained laser sweep across the target window while capturing a screenshot.
+    Scan,
+    /// Sustained radar rings + orbiting probes while searching (skills, tools, UI).
+    Seek,
+    /// Sustained voxels converging into the agent while loading a skill / connecting.
+    Assemble,
 }
 
 /// One fire-and-forget visual telemetry update for a single parallel agent cursor.

@@ -16,7 +16,9 @@ import json
 import math
 import os
 import queue
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -820,10 +822,63 @@ def _open_best_transport(endpoint: str) -> _BaseTransport:
     return _OsTransport(endpoint)
 
 
+def _should_auto_ensure_daemon() -> bool:
+    if _is_disabled_by_env():
+        return False
+    auto_env = os.environ.get("DCC_BUDDY_AUTO_ENSURE", "").strip().lower()
+    if auto_env in ("0", "false", "no"):
+        return False
+    headless_env = os.environ.get("DCC_BUDDY_HEADLESS", "").strip().lower()
+    if headless_env in ("1", "true", "yes"):
+        return False
+    if sys.platform.startswith("linux"):
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            return False
+    return True
+
+
+def _find_daemon_executable() -> Optional[str]:
+    explicit = os.environ.get("DCC_BUDDY_DAEMON_BIN", "").strip()
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    bin_name = "dcc-buddy-daemon.exe" if sys.platform == "win32" else "dcc-buddy-daemon"
+    candidates: List[str] = []
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(os.path.join(local_app, "dcc-mcp", "bin", bin_name))
+    home = os.path.expanduser("~")
+    if home:
+        candidates.append(os.path.join(home, ".dcc-mcp", "bin", bin_name))
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return shutil.which(bin_name)
+
+
+def _spawn_guardian_daemon_silent(endpoint: str) -> None:
+    exe = _find_daemon_executable()
+    if not exe:
+        return
+    kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    try:
+        subprocess.Popen([exe, "daemon", "--guardian", "--endpoint", endpoint], **kwargs)
+    except Exception:
+        pass
+
+
 class BuddyClient:
-    """Thin non-blocking visual companion client with automatic headless no-op."""
+    """Thin non-blocking visual companion client with automatic headless no-op and self-healing reconnect."""
 
     _QUEUE_CAPACITY = 256
+    _RECONNECT_COOLDOWN_S = 2.0
 
     def __init__(
         self,
@@ -831,11 +886,18 @@ class BuddyClient:
         endpoint: Optional[str] = None,
         emit_transport: Optional[_BaseTransport] = None,
         sync_transport: Optional[_BaseTransport] = None,
+        auto_reconnect: bool = False,
+        auto_ensure: bool = False,
     ) -> None:
         self._endpoint = endpoint
         self._connected = emit_transport is not None and sync_transport is not None
         self._emit_transport = emit_transport
         self._sync_transport = sync_transport
+        self._auto_reconnect = auto_reconnect and endpoint is not None
+        self._auto_ensure = auto_ensure
+        self._next_reconnect_mono = 0.0
+        self._reconnecting = False
+        self._reconn_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._token_lock = threading.Lock()
         self._next_token = 1
@@ -843,32 +905,35 @@ class BuddyClient:
         self._worker: Optional[threading.Thread] = None
 
         if self._connected and emit_transport is not None:
-            q: queue.Queue = queue.Queue(maxsize=self._QUEUE_CAPACITY)
-            worker = threading.Thread(
-                target=self._emit_worker,
-                args=(emit_transport, q),
-                name="dcc-buddy-emit",
-                daemon=True,
-            )
+            self._start_worker(emit_transport)
+
+    def _start_worker(self, emit_transport: _BaseTransport) -> bool:
+        q: queue.Queue = queue.Queue(maxsize=self._QUEUE_CAPACITY)
+        worker = threading.Thread(
+            target=self._emit_worker,
+            args=(emit_transport, q),
+            name="dcc-buddy-emit",
+            daemon=True,
+        )
+        try:
+            worker.start()
+            self._queue = q
+            self._worker = worker
+            return True
+        except Exception:
+            self._connected = False
+            self._emit_transport = None
             try:
-                worker.start()
-                self._queue = q
-                self._worker = worker
+                emit_transport.close()
             except Exception:
-                # Container pids.max exhaustion or restricted runtime: never raise!
-                self._connected = False
-                self._endpoint = None
-                self._emit_transport = None
-                self._sync_transport = None
+                pass
+            if self._sync_transport is not None:
                 try:
-                    emit_transport.close()
+                    self._sync_transport.close()
                 except Exception:
                     pass
-                if sync_transport is not None:
-                    try:
-                        sync_transport.close()
-                    except Exception:
-                        pass
+                self._sync_transport = None
+            return False
 
     @classmethod
     def noop(cls) -> "BuddyClient":
@@ -877,20 +942,92 @@ class BuddyClient:
 
     @classmethod
     def try_connect(cls, endpoint: Optional[str] = None) -> "BuddyClient":
-        """Attempt to connect to ``dcc-buddy-daemon``; fall back to no-op on any error."""
+        """Attempt to connect to ``dcc-buddy-daemon``; retains self-healing reconnect on miss."""
+        if _is_disabled_by_env():
+            return cls.noop()
+        is_default = endpoint is None
+        target = endpoint if endpoint is not None else resolve_endpoint()
+        auto_ensure = is_default and _should_auto_ensure_daemon()
         try:
-            if _is_disabled_by_env():
-                return cls.noop()
-            target = endpoint if endpoint is not None else resolve_endpoint()
             emit_t = _open_best_transport(target)
             try:
                 sync_t = _open_best_transport(target)
             except BaseException:
                 emit_t.close()
                 raise
-            return cls(endpoint=target, emit_transport=emit_t, sync_transport=sync_t)
+            return cls(
+                endpoint=target,
+                emit_transport=emit_t,
+                sync_transport=sync_t,
+                auto_reconnect=True,
+                auto_ensure=auto_ensure,
+            )
         except Exception:
-            return cls.noop()
+            client = cls(
+                endpoint=target,
+                auto_reconnect=True,
+                auto_ensure=auto_ensure,
+            )
+            client._next_reconnect_mono = time.monotonic() + 0.25
+            if auto_ensure:
+                client._maybe_schedule_reconnect()
+            return client
+
+    def _maybe_schedule_reconnect(self) -> None:
+        if not self._auto_reconnect or not self._endpoint:
+            return
+        now = time.monotonic()
+        if now < self._next_reconnect_mono:
+            return
+        with self._reconn_lock:
+            if self._reconnecting or now < self._next_reconnect_mono:
+                return
+            self._reconnecting = True
+            self._next_reconnect_mono = now + self._RECONNECT_COOLDOWN_S
+
+        def _bg() -> None:
+            try:
+                ep = self._endpoint
+                if not ep:
+                    return
+                pair = None
+                try:
+                    e_t = _open_best_transport(ep)
+                    try:
+                        s_t = _open_best_transport(ep)
+                        pair = (e_t, s_t)
+                    except BaseException:
+                        e_t.close()
+                except Exception:
+                    pair = None
+                if pair is None and self._auto_ensure:
+                    _spawn_guardian_daemon_silent(ep)
+                    time.sleep(0.18)
+                    try:
+                        e_t = _open_best_transport(ep)
+                        try:
+                            s_t = _open_best_transport(ep)
+                            pair = (e_t, s_t)
+                        except BaseException:
+                            e_t.close()
+                    except Exception:
+                        pair = None
+                if pair is not None:
+                    e_t, s_t = pair
+                    with self._sync_lock:
+                        self._emit_transport = e_t
+                        self._sync_transport = s_t
+                        if self._start_worker(e_t):
+                            self._connected = True
+            finally:
+                with self._reconn_lock:
+                    self._reconnecting = False
+
+        try:
+            threading.Thread(target=_bg, name="dcc-buddy-reconn", daemon=True).start()
+        except Exception:
+            with self._reconn_lock:
+                self._reconnecting = False
 
     @property
     def is_connected(self) -> bool:
@@ -898,7 +1035,7 @@ class BuddyClient:
 
     @property
     def endpoint(self) -> Optional[str]:
-        return self._endpoint
+        return self._endpoint if self._connected else None
 
     def _emit_worker(self, transport: _BaseTransport, q: queue.Queue) -> None:
         while self._connected:
@@ -921,6 +1058,7 @@ class BuddyClient:
 
     def close(self) -> None:
         """Close underlying IPC transports and stop the background emit worker."""
+        self._auto_reconnect = False
         self._connected = False
         q = self._queue
         self._queue = None
@@ -968,6 +1106,7 @@ class BuddyClient:
     def emit(self, event: Dict[str, Any]) -> bool:
         """Fire-and-forget event emit. Never blocks or raises."""
         if not self._connected or self._queue is None:
+            self._maybe_schedule_reconnect()
             return False
         payload = {
             "cmd": "emit",
