@@ -558,6 +558,21 @@ pub(crate) fn draw_goop_scene(
                 Rgba::new(233, 246, 251, (235.0 * op) as u8),
             );
         }
+        if let Some([hx, hy]) = c.handoff_from {
+            let life = (1.0 - c.handoff_age_secs / 1.65).clamp(0.0, 1.0) * op;
+            let travel = (c.handoff_age_secs / 0.85).clamp(0.0, 1.0);
+            if life > 0.02 {
+                canvas.draw_handoff_arc(
+                    hx,
+                    hy,
+                    cx,
+                    cy,
+                    travel,
+                    Rgba::new(r, g, b, (240.0 * life) as u8),
+                    scale,
+                );
+            }
+        }
         for pulse in &c.pulses {
             draw_click_burst(
                 canvas,
@@ -838,7 +853,11 @@ pub(crate) fn draw_goop_scene(
         draw_companion_face_and_crown(canvas, c, node, skin, scale);
         draw_signal_foreground_effects(canvas, c, node, skin, scale);
 
-        if node.is_latched || !show_pills {
+        let quiet_resting_idle = c.mood == SwarmGoopMood::Idle
+            && c.verb.is_none()
+            && c.detail.is_none()
+            && c.target_progress.is_none();
+        if node.is_latched || quiet_resting_idle || !show_pills {
             continue;
         }
         let signal_tag = format_signal_suffix(c, skin);

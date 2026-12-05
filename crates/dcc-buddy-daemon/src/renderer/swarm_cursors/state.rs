@@ -34,6 +34,12 @@ pub(crate) struct PulseWave {
     pub age_secs: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeaderDockSlot {
+    pub slot_index: u8,
+    pub resting: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveSwarmCursor {
     pub agent_id: String,
@@ -100,6 +106,10 @@ pub(crate) struct ActiveSwarmCursor {
     pub celebrate_age: f32,
     pub was_tethered: bool,
     pub snap_droplet: Option<[f32; 4]>, // [x, y, radius, age_secs]
+    /// Dynamic DPI-aware top-header dock slot (`Some` when perched in titlebar/menubar strip).
+    pub dock_slot: Option<HeaderDockSlot>,
+    /// Live human-pointer proximity translucency multiplier (`0.18..=1.0`).
+    pub hover_fade: f32,
 }
 
 #[derive(Debug)]
@@ -170,6 +180,63 @@ pub(crate) fn target_subd_ratio(
         SwarmGoopMood::Work | SwarmGoopMood::Warn => subd_work,
         _ => subd_idle,
     }
+}
+
+/// Compute DPI-aware, caption-button-safe pixel coordinates (`[x, y]`, `latch_anchor`) for
+/// header-docked companions so maximizing or resizing a DCC window never drifts Voxy over
+/// Shelf/Outliner/Channel Box panels or under Windows `— □ ×` caption controls.
+#[must_use]
+pub(crate) fn compute_header_dock_px(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    is_maximized: bool,
+    slot_index: u8,
+    resting: bool,
+) -> ([f64; 2], [f32; 2]) {
+    let dpi_scale = (f32::from(dpi.clamp(96, 384) as u16) / 96.0).clamp(1.0, 4.0);
+    let w = (width.max(1)) as f32;
+    let h = (height.max(1)) as f32;
+    // Clear Windows minimize/maximize/close buttons (~142 DIP) + right-corner workspace switcher
+    let right_safe_dip = if is_maximized { 216.0 } else { 172.0 };
+    let slot_stride_dip = if is_maximized { 48.0 } else { 52.0 };
+    let lead_x = (w - right_safe_dip * dpi_scale).max(w * 0.52);
+    let min_x = (48.0 * dpi_scale).min(w * 0.45);
+    let max_x = (w - 36.0 * dpi_scale).max(min_x);
+    let x = (lead_x - f32::from(slot_index) * slot_stride_dip * dpi_scale).clamp(min_x, max_x);
+    let base_y_dip = if is_maximized {
+        if resting { 20.0 } else { 25.0 }
+    } else if resting {
+        22.0
+    } else {
+        28.0
+    };
+    let y = (base_y_dip * dpi_scale).min((h * 0.22).max(18.0));
+    let latch_y = (3.0 * dpi_scale).min(y * 0.4);
+    ([f64::from(x), f64::from(y)], [x, latch_y])
+}
+
+/// Detect normalized top-header perch coordinates (`y <= 0.12 && x >= 0.60`) emitted by
+/// `NativeOverlayRenderer` and map them to a discrete `HeaderDockSlot`.
+fn infer_header_dock_slot(event: &SwarmCursorEvent) -> Option<HeaderDockSlot> {
+    if event.space != SwarmCursorSpace::WindowNormalized
+        || !event.path.is_empty()
+        || event.highlight_rect.is_some()
+        || !(0.60..=0.99).contains(&event.x)
+        || !(0.0..=0.125).contains(&event.y)
+    {
+        return None;
+    }
+    let resting = event.mood == Some(SwarmGoopMood::Idle) && event.y <= 0.085;
+    let slot_index = if resting || event.x >= 0.895 {
+        0
+    } else {
+        (((0.90 - event.x) / 0.04).round().clamp(1.0, 12.0)) as u8
+    };
+    Some(HeaderDockSlot {
+        slot_index,
+        resting,
+    })
 }
 
 /// Resolve an event point from `space` into overlay-local pixels.
@@ -318,7 +385,8 @@ impl SwarmSceneState {
             self.cursors.remove(&event.agent_id);
             return;
         }
-        let (tx, ty) = resolve_point(event.space, event.x, event.y, overlay_rect);
+        let dock_slot = infer_header_dock_slot(&event);
+        let (mut tx, mut ty) = resolve_point(event.space, event.x, event.y, overlay_rect);
         let role_hint = event
             .role
             .as_deref()
@@ -356,10 +424,23 @@ impl SwarmSceneState {
             let (px, py) = resolve_point(event.space, hx, hy, overlay_rect);
             [px as f32, py as f32]
         });
-        let latch_anchor = event.latch_anchor.map(|[lx, ly]| {
-            let (px, py) = resolve_point(event.space, lx, ly, overlay_rect);
+        let mut latch_anchor = event.latch_anchor.map(|[lx, ry]| {
+            let (px, py) = resolve_point(event.space, lx, ry, overlay_rect);
             [px as f32, py as f32]
         });
+        if let Some(slot) = dock_slot {
+            let ([dx, dy], dlatch) = compute_header_dock_px(
+                overlay_rect[2],
+                overlay_rect[3],
+                96,
+                overlay_rect[2] >= 1800 && overlay_rect[3] >= 1000,
+                slot.slot_index,
+                slot.resting,
+            );
+            tx = dx;
+            ty = dy;
+            latch_anchor = Some(dlatch);
+        }
         let look_at = event.look_at.map(|[lx, ly]| {
             let (px, py) = resolve_point(event.space, lx, ly, overlay_rect);
             [px as f32, py as f32]
@@ -391,25 +472,37 @@ impl SwarmSceneState {
             if event.color.is_some() || imp_color_rgb.is_some() {
                 cursor.rgb = rgb;
             }
+            let resetting_to_idle = event.mood == Some(SwarmGoopMood::Idle);
             cursor.tool = event.tool;
-            if event.verb.is_some() {
+            if resetting_to_idle {
                 cursor.verb = event.verb;
-            }
-            if event.detail.is_some() {
                 cursor.detail = event.detail;
-                cursor.detail_updated_at = now;
-                cursor.detail_opacity = 1.0;
-            }
-            if let Some(target_ramp) = event.progress_target {
-                let start_p = event.progress.unwrap_or(cursor.display_progress);
-                cursor.display_progress = start_p;
-                cursor.progress_start = start_p;
-                cursor.target_progress = Some(target_ramp);
-                cursor.progress_ramp_elapsed = 0.0;
-                cursor.progress_ramp_duration = progress_ramp_duration.max(0.15);
-            } else if event.progress.is_some() {
+                cursor.detail_opacity = if cursor.detail.is_some() { 1.0 } else { 0.0 };
                 cursor.target_progress = event.progress;
-                cursor.progress_ramp_duration = 0.0;
+                if cursor.target_progress.is_none() {
+                    cursor.display_progress = 0.0;
+                    cursor.progress_ramp_duration = 0.0;
+                }
+            } else {
+                if event.verb.is_some() {
+                    cursor.verb = event.verb;
+                }
+                if event.detail.is_some() {
+                    cursor.detail = event.detail;
+                    cursor.detail_updated_at = now;
+                    cursor.detail_opacity = 1.0;
+                }
+                if let Some(target_ramp) = event.progress_target {
+                    let start_p = event.progress.unwrap_or(cursor.display_progress);
+                    cursor.display_progress = start_p;
+                    cursor.progress_start = start_p;
+                    cursor.target_progress = Some(target_ramp);
+                    cursor.progress_ramp_elapsed = 0.0;
+                    cursor.progress_ramp_duration = progress_ramp_duration.max(0.15);
+                } else if event.progress.is_some() {
+                    cursor.target_progress = event.progress;
+                    cursor.progress_ramp_duration = 0.0;
+                }
             }
             cursor.keys = event.keys;
             if path_points.len() >= 2 && path_duration > 0.0 {
@@ -442,9 +535,8 @@ impl SwarmSceneState {
             if let Some(crown) = event.crown {
                 cursor.crown = crown;
             }
-            if latch_anchor.is_some() {
-                cursor.latch_anchor = latch_anchor;
-            }
+            cursor.dock_slot = dock_slot;
+            cursor.latch_anchor = latch_anchor;
             if look_at.is_some() {
                 cursor.look_at = look_at;
             }
@@ -500,6 +592,15 @@ impl SwarmSceneState {
                 (sx, sy, path_points[0][0], path_points[0][1])
             } else if let Some((px, py)) = parent_origin {
                 (px, py, tx, ty)
+            } else if let Some([hx, hy]) = handoff_from {
+                let max_x = (overlay_rect[2].max(64) - 24) as f64;
+                let max_y = (overlay_rect[3].max(64) - 24) as f64;
+                (
+                    f64::from(hx).clamp(24.0, max_x),
+                    f64::from(hy).clamp(24.0, max_y),
+                    tx,
+                    ty,
+                )
             } else {
                 (tx, ty, tx, ty)
             };
@@ -601,6 +702,8 @@ impl SwarmSceneState {
                     celebrate_age: 0.0,
                     was_tethered: latch_anchor.is_some(),
                     snap_droplet: None,
+                    dock_slot,
+                    hover_fade: 1.0,
                 },
             );
         }
@@ -611,8 +714,24 @@ impl SwarmSceneState {
     }
 
     /// Advance autonomous paths, progress ramps, spring physics, trails, pulses, and TTL fade.
+    #[allow(dead_code)]
     pub(crate) fn step(&mut self, dt_secs: f32, now: Instant) {
+        self.step_interactive(dt_secs, now, None, 96, false, None);
+    }
+
+    /// Interactive step that also re-anchors header-docked companions on live window
+    /// resize/maximize and ghost-fades/dodges companions when the human cursor approaches.
+    pub(crate) fn step_interactive(
+        &mut self,
+        dt_secs: f32,
+        now: Instant,
+        overlay_rect: Option<[i32; 4]>,
+        dpi: u32,
+        is_maximized: bool,
+        local_mouse: Option<[f32; 2]>,
+    ) {
         let dt = f64::from(dt_secs.clamp(0.001, 0.05));
+        let dpi_scale = (f32::from(dpi.clamp(96, 384) as u16) / 96.0).clamp(1.0, 4.0);
         let spring_omega = f64::from(self.skin.motion.spring_omega.clamp(8.0, 48.0));
         let blink_interval = self.skin.motion.blink_interval_secs;
         let mut expired = Vec::new();
@@ -620,6 +739,35 @@ impl SwarmSceneState {
         for (id, cursor) in &mut self.cursors {
             cursor.anim_phase = (cursor.anim_phase + dt_secs * 3.0) % std::f32::consts::TAU;
             cursor.elapsed_secs += dt_secs;
+
+            // Dynamically re-anchor header-docked companions whenever window bounds / maximize
+            // state changes, and politely dodge aside if the human mouse approaches the header!
+            if let (Some(slot), Some(bounds)) = (cursor.dock_slot, overlay_rect) {
+                let ([mut dx, dy], mut dlatch) = compute_header_dock_px(
+                    bounds[2],
+                    bounds[3],
+                    dpi,
+                    is_maximized,
+                    slot.slot_index,
+                    slot.resting,
+                );
+                if let Some([mx, my]) = local_mouse {
+                    let dist = (mx - dx as f32).hypot(my - dy as f32);
+                    let dodge_r = 92.0 * dpi_scale;
+                    if dist < dodge_r {
+                        let strength = (1.0 - dist / dodge_r).clamp(0.0, 1.0);
+                        let dir = if mx >= dx as f32 { -1.0 } else { 1.0 };
+                        let shift = f64::from(dir * strength * 30.0 * dpi_scale);
+                        let min_x = f64::from(44.0 * dpi_scale);
+                        let max_x = f64::from((bounds[2] as f32 - 40.0 * dpi_scale).max(48.0));
+                        dx = (dx + shift).clamp(min_x, max_x);
+                        dlatch[0] = dx as f32;
+                    }
+                }
+                cursor.target_x = dx;
+                cursor.target_y = dy;
+                cursor.latch_anchor = Some(dlatch);
+            }
 
             // Advance autonomous multi-waypoint path if active
             if cursor.path_points.len() >= 2 && cursor.path_duration > 0.0 {
@@ -784,17 +932,55 @@ impl SwarmSceneState {
                 (1.0 - (detail_age - 2.6) / 0.6).clamp(0.0, 1.0)
             };
 
-            // Cursor TTL fade-out
-            let idle = now.saturating_duration_since(cursor.last_event_at);
-            if idle > cursor.ttl {
-                let past = idle.saturating_sub(cursor.ttl).as_secs_f32();
-                cursor.opacity = (1.0 - past / FADE_OUT_SECS).clamp(0.0, 1.0);
-                if cursor.opacity <= 0.001 {
-                    expired.push(id.clone());
+            // Human pointer proximity ghost-fade: smoothly turn translucent glass (18% alpha)
+            // whenever the user moves their mouse over/near Voxy or an agent pill!
+            let goal_hover_fade = if let Some([mx, my]) = local_mouse {
+                let cx = cursor.x as f32;
+                let cy = cursor.y as f32;
+                let body_dist = (mx - cx).hypot(my - cy);
+                // Also include the label pill region right below active companions
+                let pill_dx = (mx - cx).abs() - 64.0 * dpi_scale;
+                let pill_dy = (my - (cy + 34.0 * dpi_scale)).abs() - 20.0 * dpi_scale;
+                let pill_dist = if cursor.mood != SwarmGoopMood::Idle {
+                    pill_dx.max(0.0).hypot(pill_dy.max(0.0))
+                } else {
+                    f32::INFINITY
+                };
+                let near = body_dist.min(pill_dist);
+                let inner_r = 36.0 * dpi_scale;
+                let outer_r = 108.0 * dpi_scale;
+                if near <= inner_r {
+                    0.18
+                } else if near < outer_r {
+                    let t = (near - inner_r) / (outer_r - inner_r);
+                    0.18 + 0.82 * (t * t * (3.0 - 2.0 * t))
+                } else {
+                    1.0
                 }
             } else {
-                cursor.opacity = 1.0;
-            }
+                1.0
+            };
+            let fade_speed = if goal_hover_fade < cursor.hover_fade {
+                18.0
+            } else {
+                8.0
+            };
+            cursor.hover_fade +=
+                (goal_hover_fade - cursor.hover_fade) * (dt_secs * fade_speed).min(1.0);
+
+            // Cursor TTL fade-out combined with live pointer hover-fade
+            let idle = now.saturating_duration_since(cursor.last_event_at);
+            let ttl_opacity = if idle > cursor.ttl {
+                let past = idle.saturating_sub(cursor.ttl).as_secs_f32();
+                let op = (1.0 - past / FADE_OUT_SECS).clamp(0.0, 1.0);
+                if op <= 0.001 {
+                    expired.push(id.clone());
+                }
+                op
+            } else {
+                1.0
+            };
+            cursor.opacity = (ttl_opacity * cursor.hover_fade).clamp(0.0, 1.0);
         }
 
         for id in expired {
@@ -1013,5 +1199,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn maximized_header_dock_clears_caption_buttons_and_dodges_human_pointer() {
+        let mut scene = SwarmSceneState::default();
+        let windowed = [100, 80, 1280, 800];
+        let maximized = [0, 0, 2948, 1976];
+        let t0 = Instant::now();
+
+        let mut lead = base_event("voxy-lead", 0.90, 0.095);
+        lead.mood = Some(SwarmGoopMood::Work);
+        lead.verb = Some("busy".into());
+        lead.detail = Some("Rigging".into());
+        lead.progress = Some(0.5);
+        scene.apply_event(lead, windowed, t0);
+
+        // Now maximize the DCC window to 2948x1976 @ 144 DPI (1.5x) without sending any new event!
+        scene.step_interactive(0.016, t0, Some(maximized), 144, true, None);
+        let c_max = scene.cursors.get("voxy-lead").expect("lead exists");
+        // Must NOT drift down to 0.095 * 1976 = 188px; must stay in titlebar strip (< 52px)
+        // and clear Windows caption buttons (> 210 DIP * 1.5 = 315px from right edge)!
+        assert!(
+            c_max.target_y < 52.0,
+            "maximized header perch must stay in titlebar strip, got y={}",
+            c_max.target_y
+        );
+        assert!(
+            c_max.target_x <= 2948.0 - 310.0 && c_max.target_x > 2400.0,
+            "maximized header perch must clear caption buttons without drifting inward, got x={}",
+            c_max.target_x
+        );
+        let unhovered_x = c_max.target_x;
+        let unhovered_y = c_max.target_y;
+
+        // Move human mouse cursor directly over the docked companion -> must dodge & ghost-fade!
+        for _ in 0..20 {
+            scene.step_interactive(
+                0.016,
+                t0,
+                Some(maximized),
+                144,
+                true,
+                Some([unhovered_x as f32 + 4.0, unhovered_y as f32]),
+            );
+        }
+        let c_hover = scene.cursors.get("voxy-lead").expect("lead hovered");
+        assert!(
+            c_hover.opacity < 0.25,
+            "human pointer over companion must ghost-fade opacity (<0.25), got {}",
+            c_hover.opacity
+        );
+        assert!(
+            (c_hover.target_x - unhovered_x).abs() > 15.0,
+            "header-docked companion must politely dodge human pointer"
+        );
+
+        // Transition back to resting Idle -> stale verb/detail/progress must clear cleanly!
+        let mut idle_ev = base_event("voxy-lead", 0.93, 0.075);
+        idle_ev.mood = Some(SwarmGoopMood::Idle);
+        idle_ev.verb = None;
+        idle_ev.detail = None;
+        idle_ev.progress = None;
+        scene.apply_event(idle_ev, maximized, t0);
+        let c_idle = scene.cursors.get("voxy-lead").expect("lead idle");
+        assert!(c_idle.verb.is_none());
+        assert!(c_idle.detail.is_none());
+        assert!(c_idle.target_progress.is_none());
     }
 }

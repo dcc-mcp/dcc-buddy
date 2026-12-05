@@ -14,8 +14,17 @@ When the daemon is not running (CI, render farms, or `DCC_BUDDY_DISABLE=1`), all
 | macOS / Linux | `~/.dcc-mcp/buddy.sock` |
 
 ```bash
-# Start on the platform default endpoint
+# Ensure the daemon is running in the background with Guardian keepalive (recommended)
+dcc-buddy ensure --json
+
+# Start directly on the platform default endpoint (zero console window on Windows)
 dcc-buddy-daemon
+
+# Start with Guardian watchdog supervisor (2 s Ping health checks + crash-loop circuit breaker)
+dcc-buddy-daemon --guardian
+
+# Allow screen recorders (e.g. OBS Display Capture) to record the companion overlay
+dcc-buddy-daemon --guardian --capture-visible --skin voxy
 
 # Override the endpoint (also honored by clients via DCC_BUDDY_ENDPOINT)
 dcc-buddy-daemon --endpoint /tmp/my-buddy.sock
@@ -23,14 +32,18 @@ dcc-buddy-daemon --endpoint /tmp/my-buddy.sock
 # Run in line-delimited JSONL stdio mode (useful for tests or embedded supervisors)
 dcc-buddy-daemon --stdio
 
-# Check version
+# Check live status or version
+dcc-buddy status --json
 dcc-buddy-daemon --version
 ```
 
 Environment variables:
 
 - `DCC_BUDDY_ENDPOINT` — custom pipe/socket path for both daemon and clients.
-- `DCC_BUDDY_DISABLE=1` — disable all client emission (immediate no-op).
+- `DCC_BUDDY_DISABLE=1` — disable all client emission and guardian supervision (immediate no-op).
+- `DCC_BUDDY_HEADLESS=1` — force zero-GUI `HeadlessRenderer` mode (automatic in headless Linux CI and Windows Session 0).
+- `DCC_BUDDY_AUTO_ENSURE=0` — opt out of `BuddyClient::global()` / `try_connect()` automatic background daemon startup on interactive desktops.
+- `DCC_BUDDY_CAPTURE_VISIBLE=1` — disable `WDA_EXCLUDEFROMCAPTURE` so OBS / screen recording captures the overlay (`YieldOverlay` still hides it synchronously before `dcc-cua` `pixels_only` screenshots).
 
 Only one daemon owns the endpoint at a time. When **DCC Buddy** (`dcc-mcp-desktop`) is running, it hosts or adopts the same endpoint; standalone producers connect automatically without extra configuration.
 
