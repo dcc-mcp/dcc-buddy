@@ -18,6 +18,7 @@ const MAX_TRAIL_POINTS: usize = 14;
 const MAX_PULSES: usize = 4;
 const PULSE_DURATION_SECS: f32 = 0.52;
 const HANDOFF_DURATION_SECS: f32 = 1.65;
+const MERGE_DURATION_SECS: f32 = 0.55;
 const FADE_OUT_SECS: f32 = 0.45;
 
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +111,10 @@ pub(crate) struct ActiveSwarmCursor {
     pub dock_slot: Option<HeaderDockSlot>,
     /// Live human-pointer proximity translucency multiplier (`0.18..=1.0`).
     pub hover_fade: f32,
+    /// `Some(age_secs)` while a finished sub-agent is merging (shrinking + gliding) back into its parent.
+    pub merge_age: Option<f32>,
+    /// `Some(slot)` when a helper sub-agent has no own target and should orbit its parent's work point.
+    pub follow_slot: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -382,11 +387,54 @@ impl SwarmSceneState {
         now: Instant,
     ) {
         if event.remove {
-            self.cursors.remove(&event.agent_id);
+            let can_merge = !event.agent_id.starts_with("dispatch-travel-")
+                && self
+                    .cursors
+                    .get(&event.agent_id)
+                    .and_then(|c| c.parent_id.as_deref())
+                    .is_some_and(|pid| self.cursors.contains_key(pid));
+            if can_merge {
+                if let Some(c) = self.cursors.get_mut(&event.agent_id)
+                    && c.merge_age.is_none()
+                {
+                    c.merge_age = Some(0.0);
+                    c.path_points.clear();
+                    c.path_duration = 0.0;
+                    c.verb = None;
+                    c.detail = None;
+                    c.target_progress = None;
+                    c.highlight_rect = None;
+                }
+            } else {
+                self.cursors.remove(&event.agent_id);
+            }
             return;
         }
         let dock_slot = infer_header_dock_slot(&event);
-        let (mut tx, mut ty) = resolve_point(event.space, event.x, event.y, overlay_rect);
+        // `x = NaN` is a planner sentinel: `y >= 1` = follow parent in orbit slot `y`,
+        // `y == 0` = hold the last work position (no jump back to the window header).
+        let follow_slot = (event.x.is_nan() && event.y >= 1.0).then(|| event.y.clamp(1.0, 10.0) as u8);
+        let hold_position = event.x.is_nan() && event.y < 1.0;
+        let parent_pos = event
+            .parent_id
+            .as_deref()
+            .and_then(|pid| self.cursors.get(pid))
+            .map(|p| (p.x, p.y));
+        let (mut tx, mut ty) = if follow_slot.is_some() {
+            parent_pos.unwrap_or((f64::from(overlay_rect[2]) * 0.5, f64::from(overlay_rect[3]) * 0.5))
+        } else if hold_position {
+            self.cursors
+                .get(&event.agent_id)
+                .map(|c| (c.target_x, c.target_y))
+                .or_else(|| {
+                    event
+                        .handoff_from
+                        .map(|[hx, hy]| resolve_point(event.space, hx, hy, overlay_rect))
+                })
+                .unwrap_or_else(|| resolve_point(SwarmCursorSpace::WindowNormalized, 0.50, 0.30, overlay_rect))
+        } else {
+            resolve_point(event.space, event.x, event.y, overlay_rect)
+        };
         let role_hint = event
             .role
             .as_deref()
@@ -465,6 +513,8 @@ impl SwarmSceneState {
             .map_or(0.0, |ms| (ms as f32) / 1000.0);
 
         if let Some(cursor) = self.cursors.get_mut(&event.agent_id) {
+            cursor.merge_age = None;
+            cursor.follow_slot = follow_slot;
             cursor.name = name;
             if event.role.is_some() {
                 cursor.role = event.role;
@@ -638,6 +688,15 @@ impl SwarmSceneState {
                 self.skin.geometry.subd_idle,
                 self.skin.geometry.subd_work,
             );
+            let base_radius =
+                (event.radius.unwrap_or(default_radius) * imp_radius_scale).clamp(9.0, 56.0);
+            // Split-out "budding": a child born from its parent starts as a tiny droplet
+            // inside the parent body and springs up to full size while flying away.
+            let spawn_radius = if parent_origin.is_some() || handoff_from.is_some() {
+                base_radius * 0.32
+            } else {
+                base_radius
+            };
             self.cursors.insert(
                 event.agent_id.clone(),
                 ActiveSwarmCursor {
@@ -689,10 +748,8 @@ impl SwarmSceneState {
                     crown: event.crown.unwrap_or(SwarmGoopCrown::None),
                     latch_anchor,
                     look_at,
-                    goop_radius: (event.radius.unwrap_or(default_radius) * imp_radius_scale)
-                        .clamp(9.0, 56.0),
-                    target_radius: (event.radius.unwrap_or(default_radius) * imp_radius_scale)
-                        .clamp(9.0, 56.0),
+                    goop_radius: spawn_radius,
+                    target_radius: base_radius,
                     parent_id: event.parent_id,
                     signal: event.signal,
                     subd_ratio: init_subd,
@@ -704,6 +761,8 @@ impl SwarmSceneState {
                     snap_droplet: None,
                     dock_slot,
                     hover_fade: 1.0,
+                    merge_age: None,
+                    follow_slot,
                 },
             );
         }
@@ -735,10 +794,54 @@ impl SwarmSceneState {
         let spring_omega = f64::from(self.skin.motion.spring_omega.clamp(8.0, 48.0));
         let blink_interval = self.skin.motion.blink_interval_secs;
         let mut expired = Vec::new();
+        let positions: BTreeMap<String, (f64, f64, f32)> = self
+            .cursors
+            .iter()
+            .map(|(id, c)| (id.clone(), (c.x, c.y, c.goop_radius)))
+            .collect();
 
         for (id, cursor) in &mut self.cursors {
             cursor.anim_phase = (cursor.anim_phase + dt_secs * 3.0) % std::f32::consts::TAU;
             cursor.elapsed_secs += dt_secs;
+
+            // Merge-back: glide into the parent body, shrink to a droplet, then dissolve.
+            if let Some(age) = cursor.merge_age.as_mut() {
+                *age += dt_secs;
+                let parent = cursor
+                    .parent_id
+                    .as_deref()
+                    .and_then(|pid| positions.get(pid));
+                match parent {
+                    Some(&(px, py, _)) if *age < MERGE_DURATION_SECS => {
+                        cursor.target_x = px;
+                        cursor.target_y = py;
+                        cursor.dock_slot = None;
+                        cursor.target_radius = (cursor.target_radius * 0.3).max(6.0);
+                        cursor.last_event_at = now;
+                    }
+                    _ => {
+                        expired.push(id.clone());
+                        continue;
+                    }
+                }
+            }
+
+            // Helper sub-agents without their own target orbit the parent's live work point,
+            // so the whole team gathers where the operation happens (never parked in the header).
+            if cursor.merge_age.is_none()
+                && let Some(slot) = cursor.follow_slot
+                && let Some(&(px, py, pr)) = cursor.parent_id.as_deref().and_then(|pid| positions.get(pid))
+            {
+                const ORBIT_ANGLES_DEG: [f32; 6] = [140.0, 40.0, 195.0, -15.0, 100.0, 80.0];
+                let base = ORBIT_ANGLES_DEG[usize::from(slot.saturating_sub(1)) % ORBIT_ANGLES_DEG.len()];
+                let wobble = (cursor.elapsed_secs * 0.9 + f32::from(slot)).sin() * 6.0;
+                let ang = (base + wobble).to_radians();
+                let dist = f64::from((pr * 2.7).max(34.0) + cursor.goop_radius);
+                cursor.target_x = px + f64::from(ang.cos()) * dist;
+                cursor.target_y = py + f64::from(ang.sin()) * dist;
+                cursor.dock_slot = None;
+                cursor.latch_anchor = None;
+            }
 
             // Dynamically re-anchor header-docked companions whenever window bounds / maximize
             // state changes, and politely dodge aside if the human mouse approaches the header!
@@ -981,6 +1084,10 @@ impl SwarmSceneState {
                 1.0
             };
             cursor.opacity = (ttl_opacity * cursor.hover_fade).clamp(0.0, 1.0);
+            if let Some(age) = cursor.merge_age {
+                let t = (age / MERGE_DURATION_SECS).clamp(0.0, 1.0);
+                cursor.opacity *= 1.0 - t * t;
+            }
         }
 
         for id in expired {

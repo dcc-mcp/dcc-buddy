@@ -872,13 +872,14 @@ pub const DESKTOP_STAGE_HWND: u64 = 0;
 const RESTING_PERCH_X: f64 = 0.93;
 const RESTING_PERCH_Y: f64 = 0.075;
 const RESTING_LATCH_ANCHOR: [f32; 2] = [0.93, 0.035];
-const ACTIVE_HEADER_PERCH_X: f64 = 0.90;
-const ACTIVE_HEADER_PERCH_Y: f64 = 0.095;
 const DESKTOP_CENTER_STAGE_X: f64 = 0.50;
 const DESKTOP_CENTER_STAGE_Y: f64 = 0.42;
 const DESKTOP_CONDUCTOR_PERCH_Y: f64 = 0.048;
-const DISPATCH_TRAVEL_WINDOW_MS: u64 = 950;
+const DISPATCH_TRAVEL_WINDOW_MS: u64 = 700;
+const CHILD_REVEAL_DELAY_MS: u64 = 560;
 const ARRIVAL_HANDOFF_WINDOW_MS: u64 = 1_500;
+/// Window-normalized landing point where a dispatched child agent enters its target window.
+const ARRIVAL_POINT: [f64; 2] = [0.50, 0.22];
 
 #[cfg(windows)]
 fn is_valid_target_window(hwnd: u64) -> bool {
@@ -1017,6 +1018,9 @@ impl NativeOverlayRenderer {
                 (
                     u8::from(s.status != BuddyStatus::Idle),
                     u8::from(under_active_parent),
+                    // Dispatched persona agents (with a parent) own the window's body over
+                    // generic unparented tool sessions such as `dcc-cua` host sessions.
+                    u8::from(s.parent.is_some()),
                     u8::from(s.role == BuddyRole::Lead),
                     s.status.priority(),
                     s.updated_at_ms,
@@ -1112,7 +1116,7 @@ impl NativeOverlayRenderer {
                         .as_ref()
                         .and_then(|t| t.rect)
                         .filter(|r| r.width > 0.0 && r.height > 0.0)
-                        .map(|r| (r.x + r.width * 0.5, r.y + r.height * 0.22))
+                        .map(|r| (r.x + r.width * ARRIVAL_POINT[0], r.y + r.height * ARRIVAL_POINT[1]))
                         .or_else(|| query_window_center_screen_px(child_hwnd));
                     if let Some((dx, dy)) = dst {
                         let spec = primary.role.spec();
@@ -1191,6 +1195,20 @@ impl NativeOverlayRenderer {
             let mut ev = Self::session_to_cursor_event(primary);
             ev.agent_id = Self::lead_agent_id_for_hwnd(hwnd);
             ev.parent_id = None;
+            if ev.x.is_nan() {
+                // The window's own agent never orbits anyone: hold its last work position.
+                ev.y = 0.0;
+            }
+            let child_age_ms = snapshot.timestamp_ms.saturating_sub(primary.spawned_at_ms);
+            // While the desktop Director's split-out traveler is still flying across the screen,
+            // keep the child hidden so exactly one body travels; it then "lands" in its window.
+            if desktop_lead_active
+                && primary.parent.is_some()
+                && primary.parent.as_deref() == chosen_desktop_lead.map(|d| d.session.as_str())
+                && child_age_ms < CHILD_REVEAL_DELAY_MS
+            {
+                continue;
+            }
             if primary.status == BuddyStatus::Idle {
                 if stationed_under_active_parent {
                     // Stationed Standby ("驻守待命", e.g. OBS Agent standing by on OBS Studio):
@@ -1203,16 +1221,16 @@ impl NativeOverlayRenderer {
                         .unwrap_or("standby");
                     ev.verb = Some(standby_tag.to_owned());
                     ev.detail = primary.detail.clone();
+                    ev.x = f64::NAN;
+                    ev.y = 0.0;
+                    ev.latch_anchor = None;
                 } else {
                     // Final quiet resting companion ("原始状态")
                     ev.name = Some("Voxy".to_owned());
                 }
             }
-            if primary.parent.is_some()
-                && snapshot.timestamp_ms.saturating_sub(primary.spawned_at_ms)
-                    <= ARRIVAL_HANDOFF_WINDOW_MS
-            {
-                ev.handoff_from = Some([0.50, 0.04]);
+            if primary.parent.is_some() && child_age_ms <= ARRIVAL_HANDOFF_WINDOW_MS {
+                ev.handoff_from = Some(ARRIVAL_POINT);
             }
             by_hwnd.entry(hwnd).or_default().insert(0, ev);
         }
@@ -1279,6 +1297,11 @@ impl NativeOverlayRenderer {
             };
         }
 
+        let interaction_rect = session
+            .active_interaction
+            .as_ref()
+            .and_then(|i| i.target.rect)
+            .filter(|r| r.width > 0.0 && r.height > 0.0 && r.width < 900.0 && r.height < 700.0);
         let explicit_point = session
             .active_interaction
             .as_ref()
@@ -1299,23 +1322,19 @@ impl NativeOverlayRenderer {
             };
             (px, py, sp, None)
         } else if is_sub {
-            // Non-pointing sub-agents dock cleanly along the top header bar next to their Lead
-            // instead of piling up at `(0.5, 0.5)` dead-center in the artist's 3D viewport!
-            let slot_x = (ACTIVE_HEADER_PERCH_X - f64::from(sub_header_slot.clamp(1, 10)) * 0.04)
-                .clamp(0.62, 0.88);
+            // Helper sub-agents without their own work point gather around their parent's live
+            // work point (`x = NaN` follow sentinel, `y` = orbit slot) instead of lining up in
+            // the window header, so the team visibly works where the operation happens.
             (
-                slot_x,
-                ACTIVE_HEADER_PERCH_Y,
+                f64::NAN,
+                f64::from(sub_header_slot.clamp(1, 10)),
                 SwarmCursorSpace::WindowNormalized,
-                Some([slot_x, f64::from(RESTING_LATCH_ANCHOR[1])]),
+                None,
             )
         } else {
-            (
-                ACTIVE_HEADER_PERCH_X,
-                ACTIVE_HEADER_PERCH_Y,
-                SwarmCursorSpace::WindowNormalized,
-                Some([RESTING_LATCH_ANCHOR[0] as f64, RESTING_LATCH_ANCHOR[1] as f64]),
-            )
+            // Active Lead between operations: hold its last work position (`x = NaN, y = 0`
+            // sentinel) instead of snapping back to the header after every click/drag.
+            (f64::NAN, 0.0, SwarmCursorSpace::WindowNormalized, None)
         };
 
         let mood = match session.status {
@@ -1358,7 +1377,9 @@ impl NativeOverlayRenderer {
             space,
             x,
             y,
-            highlight_rect: element_rect.map(|r| [r.x, r.y, r.width, r.height]),
+            highlight_rect: interaction_rect
+                .or(element_rect)
+                .map(|r| [r.x, r.y, r.width, r.height]),
             zone_rect: None,
             rubber_band_from: None,
             handoff_from: None,
@@ -2110,12 +2131,25 @@ mod tests {
             d_multi.iter().any(|e| e.agent_id == "dispatch-travel-obs-agent"),
             "freshly spawned child emits split-out dispatch traveler on Desktop Stage"
         );
-        // OBS (3003), Blender (2002), and Maya (1001) ALL display their own stationed agents!
+        // While its split-out droplet is still in flight (<560ms old), the OBS child is
+        // carried by the desktop traveler only, so exactly one body crosses the screen.
+        assert!(
+            !p_multi.contains_key(&3003),
+            "in-flight child must not also appear in its target window"
+        );
+        // Once landed, every app shows its own stationed agent.
+        let mut snap_landed = snap_multi.clone();
+        snap_landed.timestamp_ms = 1_200;
+        let p_multi = NativeOverlayRenderer::plan_overlay_events_with_filter(&snap_landed, |h| h != 0);
         let obs_ev = &p_multi.get(&3003).expect("OBS stationed agent")[0];
         assert_eq!(obs_ev.name.as_deref(), Some("OBS Recorder"));
         assert_eq!(obs_ev.mood, Some(SwarmGoopMood::Idle));
         assert_eq!(obs_ev.detail.as_deref(), Some("REC 待命中"));
         assert!(obs_ev.handoff_from.is_some());
+        assert!(
+            obs_ev.x.is_nan() && obs_ev.y == 0.0,
+            "stationed agent holds its landing spot instead of parking in the header"
+        );
         assert_eq!(
             p_multi.get(&2002).expect("Blender active agent")[0].mood,
             Some(SwarmGoopMood::Work)
