@@ -1006,25 +1006,36 @@ impl NativeOverlayRenderer {
         }
 
         // Elect one primary stationed representative per HWND, and place any extra active
-        // concurrent sessions on the same HWND into horizontal header slots `1..=10`.
+        // concurrent sessions on the same HWND as sub-agents budding from that primary.
+        // Crucially, a session whose parent is ALSO a candidate on this same HWND is a
+        // local child (e.g. LookDev under Blender Agent, Animator under Maya Agent) and
+        // must NEVER steal the primary slot from its parent, otherwise the primary body
+        // flips identity and duplicates the parent's pill during the split transition.
         let mut primary_per_hwnd: BTreeMap<u64, &SessionSnapshot> = BTreeMap::new();
         let mut any_active_window = false;
         for (&hwnd, candidates) in &sessions_by_hwnd {
+            let candidate_ids: HashSet<&str> =
+                candidates.iter().map(|s| s.session.as_str()).collect();
             let primary = candidates.iter().copied().max_by_key(|s| {
-                let under_active_parent = s
+                let is_local_child = s
                     .parent
                     .as_deref()
-                    .is_some_and(|p| active_session_ids.contains(p));
+                    .is_some_and(|p| candidate_ids.contains(p));
+                let under_active_parent = !is_local_child
+                    && s.parent
+                        .as_deref()
+                        .is_some_and(|p| active_session_ids.contains(p));
                 (
                     u8::from(s.status != BuddyStatus::Idle),
+                    u8::from(!is_local_child),
                     u8::from(under_active_parent),
-                    // Dispatched persona agents (with a parent) own the window's body over
-                    // generic unparented tool sessions such as `dcc-cua` host sessions.
+                    // Dispatched persona agents (with an external parent) own the window's body
+                    // over generic unparented tool sessions such as `dcc-cua` host sessions.
                     u8::from(s.parent.is_some()),
                     u8::from(s.role == BuddyRole::Lead),
                     s.status.priority(),
-                    s.updated_at_ms,
                     std::cmp::Reverse(s.spawned_at_ms),
+                    s.updated_at_ms,
                 )
             });
             let Some(primary_session) = primary else {
@@ -1060,8 +1071,8 @@ impl NativeOverlayRenderer {
                 s.spawned_at_ms,
             )
         });
-        let desktop_lead_active = chosen_desktop_lead
-            .is_some_and(|lead| lead.status != BuddyStatus::Idle);
+        let desktop_lead_active =
+            chosen_desktop_lead.is_some_and(|lead| lead.status != BuddyStatus::Idle);
         let any_active_anywhere = any_active_window || desktop_lead_active;
 
         if let Some(d_lead) = chosen_desktop_lead
@@ -1074,9 +1085,11 @@ impl NativeOverlayRenderer {
             ev.crown = Some(SwarmGoopCrown::Spark);
             ev.latch_anchor = None;
 
-            let explicit_rect = d_lead.target.as_ref().and_then(|t| t.rect).filter(|r| {
-                r.width >= 0.0 && r.height >= 0.0 && (r.x != 0.0 || r.y != 0.0)
-            });
+            let explicit_rect = d_lead
+                .target
+                .as_ref()
+                .and_then(|t| t.rect)
+                .filter(|r| r.width >= 0.0 && r.height >= 0.0 && (r.x != 0.0 || r.y != 0.0));
             if let Some(r) = explicit_rect {
                 let cx = r.x + r.width * 0.5;
                 let cy = r.y + r.height * 0.5;
@@ -1116,7 +1129,12 @@ impl NativeOverlayRenderer {
                         .as_ref()
                         .and_then(|t| t.rect)
                         .filter(|r| r.width > 0.0 && r.height > 0.0)
-                        .map(|r| (r.x + r.width * ARRIVAL_POINT[0], r.y + r.height * ARRIVAL_POINT[1]))
+                        .map(|r| {
+                            (
+                                r.x + r.width * ARRIVAL_POINT[0],
+                                r.y + r.height * ARRIVAL_POINT[1],
+                            )
+                        })
                         .or_else(|| query_window_center_screen_px(child_hwnd));
                     if let Some((dx, dy)) = dst {
                         let spec = primary.role.spec();
@@ -1125,8 +1143,10 @@ impl NativeOverlayRenderer {
                         } else {
                             SwarmCursorSpace::WindowNormalized
                         };
-                        by_hwnd.entry(DESKTOP_STAGE_HWND).or_default().push(
-                            SwarmCursorEvent {
+                        by_hwnd
+                            .entry(DESKTOP_STAGE_HWND)
+                            .or_default()
+                            .push(SwarmCursorEvent {
                                 agent_id: format!("dispatch-travel-{}", primary.session),
                                 name: Some(primary.label.clone()),
                                 avatar: None,
@@ -1141,7 +1161,12 @@ impl NativeOverlayRenderer {
                                 handoff_from: None,
                                 role: Some(format!("{:?}", primary.role).to_lowercase()),
                                 tool: SwarmCursorTool::Pointer,
-                                verb: Some("dispatch".into()),
+                                verb: primary
+                                    .detail
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|d| !d.is_empty() && d.chars().count() <= 34)
+                                    .map(str::to_owned),
                                 detail: primary.detail.clone(),
                                 progress: None,
                                 progress_target: None,
@@ -1159,8 +1184,7 @@ impl NativeOverlayRenderer {
                                 keys: Vec::new(),
                                 ttl_ms: Some(1_000),
                                 remove: false,
-                            },
-                        );
+                            });
                     }
                 }
             }
@@ -1211,15 +1235,14 @@ impl NativeOverlayRenderer {
             }
             if primary.status == BuddyStatus::Idle {
                 if stationed_under_active_parent {
-                    // Stationed Standby ("驻守待命", e.g. OBS Agent standing by on OBS Studio):
-                    // keep its distinct role persona, color, and concise standby tag!
+                    // Stationed Standby: keep its distinct role persona, color, and caller detail.
                     let standby_tag = primary
                         .detail
                         .as_deref()
                         .map(str::trim)
                         .filter(|d| !d.is_empty() && d.chars().count() <= 34)
-                        .unwrap_or("standby");
-                    ev.verb = Some(standby_tag.to_owned());
+                        .map(str::to_owned);
+                    ev.verb = standby_tag;
                     ev.detail = primary.detail.clone();
                     ev.x = f64::NAN;
                     ev.y = 0.0;
@@ -1253,12 +1276,11 @@ impl NativeOverlayRenderer {
         let spec = session.role.spec();
         let is_sub = session.role != BuddyRole::Lead || session.parent.is_some();
 
-        // Distinguish specific UI element rectangles from full-window / full-viewport bounds (~>520x360)
-        let element_rect = session
-            .target
-            .as_ref()
-            .and_then(|t| t.rect)
-            .filter(|r| r.width > 0.0 && r.height > 0.0 && (r.width < 520.0 || r.height < 360.0));
+        // Distinguish specific UI element / selection rectangles from full-window bounds.
+        let element_rect =
+            session.target.as_ref().and_then(|t| t.rect).filter(|r| {
+                r.width > 0.0 && r.height > 0.0 && (r.width < 920.0 || r.height < 680.0)
+            });
 
         if session.status == BuddyStatus::Idle {
             return SwarmCursorEvent {
@@ -1286,7 +1308,10 @@ impl NativeOverlayRenderer {
                 effect: SwarmCursorEffect::None,
                 mood: Some(SwarmGoopMood::Idle),
                 crown: None,
-                latch_anchor: Some([RESTING_LATCH_ANCHOR[0] as f64, RESTING_LATCH_ANCHOR[1] as f64]),
+                latch_anchor: Some([
+                    RESTING_LATCH_ANCHOR[0] as f64,
+                    RESTING_LATCH_ANCHOR[1] as f64,
+                ]),
                 look_at: None,
                 radius: Some(f32::from(spec.default_radius_pt)),
                 parent_id: session.parent.clone(),
@@ -1346,30 +1371,133 @@ impl NativeOverlayRenderer {
             BuddyStatus::Failed => SwarmGoopMood::Warn,
         };
 
-        let (tool, effect) = match session.active_interaction.as_ref().map(|i| &i.kind) {
-            Some(InteractionKind::Click { .. }) => {
-                (SwarmCursorTool::Click, SwarmCursorEffect::Pulse)
-            }
-            Some(InteractionKind::Drag { .. }) => (SwarmCursorTool::Drag, SwarmCursorEffect::Trail),
-            Some(InteractionKind::Type { .. }) => {
-                (SwarmCursorTool::Type, SwarmCursorEffect::KeyCombo)
-            }
-            Some(InteractionKind::LongPress { .. }) => {
-                (SwarmCursorTool::Brush, SwarmCursorEffect::Pulse)
-            }
-            Some(InteractionKind::Scrub { .. }) => {
-                (SwarmCursorTool::RigAxis, SwarmCursorEffect::RubberBand)
-            }
-            None => match session.status {
-                // Screenshot / observation: a laser sweep runs across the window.
-                BuddyStatus::Capture => (SwarmCursorTool::Inspect, SwarmCursorEffect::Scan),
-                // Searching skills/tools/UI: radar rings + orbiting probes.
-                BuddyStatus::Search => (SwarmCursorTool::Inspect, SwarmCursorEffect::Seek),
-                // Loading a skill / connecting to an app: voxels assemble into the agent.
-                BuddyStatus::Connecting => (SwarmCursorTool::Pointer, SwarmCursorEffect::Assemble),
-                _ => (SwarmCursorTool::Pointer, SwarmCursorEffect::None),
-            },
-        };
+        let (tool, effect, signal, keys, rubber_band_from) =
+            match session.active_interaction.as_ref() {
+                Some(inter) => match &inter.kind {
+                    InteractionKind::Click { .. } => (
+                        SwarmCursorTool::Click,
+                        SwarmCursorEffect::Pulse,
+                        Some(dcc_buddy_protocol::skin::SwarmSignalSlot {
+                            impression: dcc_buddy_protocol::skin::SwarmCursorImpression::Click,
+                            badge: inter.target.label.clone(),
+                            ..Default::default()
+                        }),
+                        Vec::new(),
+                        None,
+                    ),
+                    InteractionKind::Drag { from, .. } => (
+                        SwarmCursorTool::Drag,
+                        SwarmCursorEffect::Trail,
+                        Some(dcc_buddy_protocol::skin::SwarmSignalSlot {
+                            impression: dcc_buddy_protocol::skin::SwarmCursorImpression::Grab,
+                            badge: inter.target.label.clone(),
+                            ..Default::default()
+                        }),
+                        Vec::new(),
+                        Some([from.x, from.y]),
+                    ),
+                    InteractionKind::Type { text_len } => {
+                        let parsed_keys =
+                            Self::extract_type_keys(inter.target.label.as_deref(), *text_len);
+                        (
+                            SwarmCursorTool::Type,
+                            SwarmCursorEffect::KeyCombo,
+                            Some(dcc_buddy_protocol::skin::SwarmSignalSlot {
+                                impression: dcc_buddy_protocol::skin::SwarmCursorImpression::Type,
+                                badge: inter.target.label.clone(),
+                                ..Default::default()
+                            }),
+                            parsed_keys,
+                            None,
+                        )
+                    }
+                    InteractionKind::LongPress { .. } => (
+                        SwarmCursorTool::Brush,
+                        SwarmCursorEffect::Pulse,
+                        Some(dcc_buddy_protocol::skin::SwarmSignalSlot {
+                            impression: dcc_buddy_protocol::skin::SwarmCursorImpression::Sculpt,
+                            badge: inter.target.label.clone(),
+                            ..Default::default()
+                        }),
+                        Vec::new(),
+                        None,
+                    ),
+                    InteractionKind::Scrub { value } => (
+                        SwarmCursorTool::RigAxis,
+                        SwarmCursorEffect::RubberBand,
+                        Some(dcc_buddy_protocol::skin::SwarmSignalSlot {
+                            impression: dcc_buddy_protocol::skin::SwarmCursorImpression::Smooth,
+                            badge: inter
+                                .target
+                                .label
+                                .clone()
+                                .or_else(|| Some(format!("{value:.2}"))),
+                            intensity: Some((*value as f32).clamp(0.0, 1.0)),
+                            ..Default::default()
+                        }),
+                        Vec::new(),
+                        None,
+                    ),
+                },
+                None => match session.status {
+                    // Screenshot / observation: a laser sweep runs across the window.
+                    BuddyStatus::Capture => (
+                        SwarmCursorTool::Inspect,
+                        SwarmCursorEffect::Scan,
+                        None,
+                        Vec::new(),
+                        None,
+                    ),
+                    // Searching skills/tools/UI: radar rings + orbiting probes.
+                    BuddyStatus::Search => (
+                        SwarmCursorTool::Inspect,
+                        SwarmCursorEffect::Seek,
+                        None,
+                        Vec::new(),
+                        None,
+                    ),
+                    // Loading a skill / connecting to an app: voxels assemble into the agent.
+                    BuddyStatus::Connecting => (
+                        SwarmCursorTool::Pointer,
+                        SwarmCursorEffect::Assemble,
+                        None,
+                        Vec::new(),
+                        None,
+                    ),
+                    BuddyStatus::Done => (
+                        SwarmCursorTool::Pointer,
+                        SwarmCursorEffect::None,
+                        Some(dcc_buddy_protocol::skin::SwarmSignalSlot {
+                            impression: dcc_buddy_protocol::skin::SwarmCursorImpression::Done,
+                            ..Default::default()
+                        }),
+                        Vec::new(),
+                        None,
+                    ),
+                    BuddyStatus::Failed => (
+                        SwarmCursorTool::Pointer,
+                        SwarmCursorEffect::None,
+                        Some(dcc_buddy_protocol::skin::SwarmSignalSlot {
+                            impression: dcc_buddy_protocol::skin::SwarmCursorImpression::Warn,
+                            ..Default::default()
+                        }),
+                        Vec::new(),
+                        None,
+                    ),
+                    _ => (
+                        SwarmCursorTool::Pointer,
+                        SwarmCursorEffect::None,
+                        None,
+                        Vec::new(),
+                        None,
+                    ),
+                },
+            };
+
+        let look_at = interaction_rect
+            .or(element_rect)
+            .map(|r| [r.x + r.width * 0.5, r.y + r.height * 0.5])
+            .or_else(|| explicit_point.map(|(px, py)| [px, py]));
 
         SwarmCursorEvent {
             agent_id: session.session.clone(),
@@ -1384,7 +1512,7 @@ impl NativeOverlayRenderer {
                 .or(element_rect)
                 .map(|r| [r.x, r.y, r.width, r.height]),
             zone_rect: None,
-            rubber_band_from: None,
+            rubber_band_from,
             handoff_from: None,
             role: Some(format!("{:?}", session.role).to_lowercase()),
             tool,
@@ -1394,7 +1522,10 @@ impl NativeOverlayRenderer {
                 .map(str::trim)
                 .filter(|d| !d.is_empty() && d.chars().count() <= 34)
                 .map(str::to_owned)
-                .or_else(|| Some(session.status.as_str().to_owned())),
+                .or_else(|| {
+                    (session.status != BuddyStatus::Idle)
+                        .then(|| session.status.as_str().to_owned())
+                }),
             detail: session.detail.clone(),
             progress: session.progress,
             progress_target: None,
@@ -1411,14 +1542,38 @@ impl NativeOverlayRenderer {
                 BuddyRole::Param | BuddyRole::Code => SwarmGoopCrown::Node,
             }),
             latch_anchor,
-            look_at: None,
+            look_at,
             radius: Some(f32::from(spec.default_radius_pt)),
             parent_id: session.parent.clone(),
-            signal: None,
-            keys: Vec::new(),
+            signal,
+            keys,
             ttl_ms: None,
             remove: false,
         }
+    }
+
+    /// Extract floating keycap / typed-text ink tokens from an `InteractionKind::Type` target label.
+    fn extract_type_keys(label: Option<&str>, text_len: usize) -> Vec<String> {
+        if let Some(raw) = label.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.contains('+') && raw.chars().count() <= 24 {
+                let parts: Vec<String> = raw
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .take(4)
+                    .map(str::to_owned)
+                    .collect();
+                if !parts.is_empty() {
+                    return parts;
+                }
+            }
+            let clipped: String = raw.chars().take(18).collect();
+            return vec![clipped];
+        }
+        if text_len > 0 {
+            return vec!["•".repeat(text_len.clamp(1, 6))];
+        }
+        Vec::new()
     }
 
     fn removal_event(agent_id: String, hwnd: u64) -> SwarmCursorEvent {
@@ -1496,7 +1651,8 @@ impl OverlayRenderer for NativeOverlayRenderer {
             active_by_hwnd.remove(&hwnd);
         }
 
-        let desired_by_hwnd = Self::plan_overlay_events_with_filter(snapshot, is_valid_target_window);
+        let desired_by_hwnd =
+            Self::plan_overlay_events_with_filter(snapshot, is_valid_target_window);
 
         // 2. Remove stale agents or clear windows that no longer host any active/focused companion.
         let prev_hwnds: Vec<u64> = active_by_hwnd.keys().copied().collect();
@@ -1930,12 +2086,15 @@ mod tests {
             sessions: vec![maya_session.clone(), blender_session.clone(), idle_sub],
             recent_events: vec![],
         };
-        let planned = NativeOverlayRenderer::plan_overlay_events_with_filter(&snap_active, |h| h != 0);
+        let planned =
+            NativeOverlayRenderer::plan_overlay_events_with_filter(&snap_active, |h| h != 0);
         assert!(
             !planned.contains_key(&1001),
             "old Maya HWND must have zero duplicate/ghost cursors when Blender is active"
         );
-        let bl_events = planned.get(&2002).expect("Blender HWND has primary companion");
+        let bl_events = planned
+            .get(&2002)
+            .expect("Blender HWND has primary companion");
         assert_eq!(bl_events.len(), 1);
         assert_eq!(
             bl_events[0].agent_id,
@@ -2044,7 +2203,9 @@ mod tests {
         };
         let p_center =
             NativeOverlayRenderer::plan_overlay_events_with_filter(&snap_center, |h| h != 0);
-        let d_evs = p_center.get(&DESKTOP_STAGE_HWND).expect("desktop stage active");
+        let d_evs = p_center
+            .get(&DESKTOP_STAGE_HWND)
+            .expect("desktop stage active");
         assert_eq!(d_evs.len(), 1);
         assert_eq!(d_evs[0].x, DESKTOP_CENTER_STAGE_X);
         assert_eq!(d_evs[0].y, DESKTOP_CENTER_STAGE_Y);
@@ -2131,7 +2292,9 @@ mod tests {
         let d_multi = p_multi.get(&DESKTOP_STAGE_HWND).expect("desktop conductor");
         assert_eq!(d_multi[0].y, DESKTOP_CONDUCTOR_PERCH_Y);
         assert!(
-            d_multi.iter().any(|e| e.agent_id == "dispatch-travel-obs-agent"),
+            d_multi
+                .iter()
+                .any(|e| e.agent_id == "dispatch-travel-obs-agent"),
             "freshly spawned child emits split-out dispatch traveler on Desktop Stage"
         );
         // While its split-out droplet is still in flight (<560ms old), the OBS child is
@@ -2143,7 +2306,8 @@ mod tests {
         // Once landed, every app shows its own stationed agent.
         let mut snap_landed = snap_multi.clone();
         snap_landed.timestamp_ms = 1_200;
-        let p_multi = NativeOverlayRenderer::plan_overlay_events_with_filter(&snap_landed, |h| h != 0);
+        let p_multi =
+            NativeOverlayRenderer::plan_overlay_events_with_filter(&snap_landed, |h| h != 0);
         let obs_ev = &p_multi.get(&3003).expect("OBS stationed agent")[0];
         assert_eq!(obs_ev.name.as_deref(), Some("OBS Recorder"));
         assert_eq!(obs_ev.mood, Some(SwarmGoopMood::Idle));
@@ -2158,9 +2322,185 @@ mod tests {
             Some(SwarmGoopMood::Work)
         );
         assert_eq!(
-            p_multi.get(&1001).expect("Maya standby agent")[0].name.as_deref(),
+            p_multi.get(&1001).expect("Maya standby agent")[0]
+                .name
+                .as_deref(),
             Some("Maya Rigger")
         );
+    }
+
+    #[test]
+    fn planner_keeps_parent_primary_on_same_window_and_maps_mixed_interactions() {
+        use dcc_buddy_protocol::{
+            InteractionKind, InteractionPhase, InteractionState, ScreenPoint, ScreenRect,
+        };
+        let blender_hwnd = 2002u64;
+        let maya_hwnd = 1001u64;
+        let mk = |session: &str,
+                  role: BuddyRole,
+                  parent: Option<&str>,
+                  label: &str,
+                  status: BuddyStatus,
+                  hwnd: u64,
+                  spawned_at_ms: u64,
+                  updated_at_ms: u64,
+                  inter: Option<InteractionState>| SessionSnapshot {
+            session: session.into(),
+            role,
+            parent: parent.map(str::to_owned),
+            label: label.into(),
+            dcc_type: Some("blender".into()),
+            status,
+            detail: Some(label.into()),
+            progress: Some(0.5),
+            target: Some(TargetRef {
+                pid: Some(100),
+                hwnd: Some(hwnd),
+                app: None,
+                rect: Some(ScreenRect {
+                    x: 120.0,
+                    y: 200.0,
+                    width: 140.0,
+                    height: 80.0,
+                }),
+                element_ref: None,
+                label: None,
+            }),
+            orav_phase: None,
+            orav_ok: None,
+            active_interaction: inter,
+            spawned_at_ms,
+            updated_at_ms,
+        };
+
+        let snapshot = DaemonSnapshot {
+            protocol_version: 2,
+            seq: 99,
+            timestamp_ms: 5000,
+            yielded: false,
+            aggregate_status: BuddyStatus::Busy,
+            active_focus: None,
+            sessions: vec![
+                // Blender parent (older updated_at) + local LookDev child (newer updated_at + Type interaction!)
+                mk(
+                    "blender-agent",
+                    BuddyRole::Model,
+                    Some("director"),
+                    "Blender Agent",
+                    BuddyStatus::Busy,
+                    blender_hwnd,
+                    1000,
+                    2000,
+                    None,
+                ),
+                mk(
+                    "bl-lookdev",
+                    BuddyRole::Lookdev,
+                    Some("blender-agent"),
+                    "LookDev",
+                    BuddyStatus::Busy,
+                    blender_hwnd,
+                    3000,
+                    4900,
+                    Some(InteractionState {
+                        kind: InteractionKind::Type { text_len: 6 },
+                        target: TargetRef {
+                            hwnd: Some(blender_hwnd),
+                            rect: Some(ScreenRect {
+                                x: 700.0,
+                                y: 300.0,
+                                width: 160.0,
+                                height: 28.0,
+                            }),
+                            label: Some("Ctrl+S".into()),
+                            ..Default::default()
+                        },
+                        phase: InteractionPhase::Begin,
+                        started_at_ms: 4800,
+                        updated_at_ms: 4900,
+                    }),
+                ),
+                // Maya parent (Drag) + Animator child (Scrub) running concurrently!
+                mk(
+                    "maya-agent",
+                    BuddyRole::Rig,
+                    Some("director"),
+                    "Maya Agent",
+                    BuddyStatus::Busy,
+                    maya_hwnd,
+                    1100,
+                    2200,
+                    Some(InteractionState {
+                        kind: InteractionKind::Drag {
+                            from: ScreenPoint {
+                                x: 1400.0,
+                                y: 500.0,
+                            },
+                            to: ScreenPoint {
+                                x: 1600.0,
+                                y: 480.0,
+                            },
+                        },
+                        target: TargetRef {
+                            hwnd: Some(maya_hwnd),
+                            ..Default::default()
+                        },
+                        phase: InteractionPhase::Update,
+                        started_at_ms: 2100,
+                        updated_at_ms: 2200,
+                    }),
+                ),
+                mk(
+                    "maya-anim",
+                    BuddyRole::Anim,
+                    Some("maya-agent"),
+                    "Animator",
+                    BuddyStatus::Busy,
+                    maya_hwnd,
+                    3500,
+                    4950,
+                    Some(InteractionState {
+                        kind: InteractionKind::Scrub { value: 0.65 },
+                        target: TargetRef {
+                            hwnd: Some(maya_hwnd),
+                            rect: Some(ScreenRect {
+                                x: 1200.0,
+                                y: 920.0,
+                                width: 320.0,
+                                height: 28.0,
+                            }),
+                            label: Some("Frame 30".into()),
+                            ..Default::default()
+                        },
+                        phase: InteractionPhase::Update,
+                        started_at_ms: 4900,
+                        updated_at_ms: 4950,
+                    }),
+                ),
+            ],
+            recent_events: Vec::new(),
+        };
+
+        let planned = NativeOverlayRenderer::plan_overlay_events_with_filter(&snapshot, |_| true);
+        let bl = planned.get(&blender_hwnd).expect("blender events");
+        assert_eq!(bl.len(), 2, "parent + 1 child on Blender");
+        assert_eq!(
+            bl[0].name.as_deref(),
+            Some("Blender Agent"),
+            "local child must never steal primary slot from parent on same window"
+        );
+        assert_eq!(bl[1].name.as_deref(), Some("LookDev"));
+        assert_eq!(bl[1].keys, vec!["Ctrl", "S"]);
+        assert!(bl[1].highlight_rect.is_some());
+        assert!(bl[1].look_at.is_some());
+
+        let ma = planned.get(&maya_hwnd).expect("maya events");
+        assert_eq!(ma.len(), 2, "parent + 1 child on Maya");
+        assert_eq!(ma[0].name.as_deref(), Some("Maya Agent"));
+        assert!(ma[0].rubber_band_from.is_some());
+        assert_eq!(ma[1].name.as_deref(), Some("Animator"));
+        assert_eq!(ma[1].tool, SwarmCursorTool::RigAxis);
+        assert!(ma[1].highlight_rect.is_some());
     }
 
     #[cfg(windows)]
@@ -2192,7 +2532,10 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         let title_a: Vec<u16> = OsStr::new("TargetA").encode_wide().chain(Some(0)).collect();
-        let title_b: Vec<u16> = OsStr::new("BlockerB").encode_wide().chain(Some(0)).collect();
+        let title_b: Vec<u16> = OsStr::new("BlockerB")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let wc = WNDCLASSW {
             lpfnWndProc: Some(test_wnd_proc),

@@ -423,7 +423,8 @@ impl SwarmSceneState {
         let dock_slot = infer_header_dock_slot(&event);
         // `x = NaN` is a planner sentinel: `y >= 1` = follow parent in orbit slot `y`,
         // `y == 0` = hold the last work position (no jump back to the window header).
-        let follow_slot = (event.x.is_nan() && event.y >= 1.0).then(|| event.y.clamp(1.0, 10.0) as u8);
+        let follow_slot =
+            (event.x.is_nan() && event.y >= 1.0).then(|| event.y.clamp(1.0, 10.0) as u8);
         let hold_position = event.x.is_nan() && event.y < 1.0;
         let parent_pos = event
             .parent_id
@@ -431,7 +432,10 @@ impl SwarmSceneState {
             .and_then(|pid| self.cursors.get(pid))
             .map(|p| (p.x, p.y));
         let (mut tx, mut ty) = if follow_slot.is_some() {
-            parent_pos.unwrap_or((f64::from(overlay_rect[2]) * 0.5, f64::from(overlay_rect[3]) * 0.5))
+            parent_pos.unwrap_or((
+                f64::from(overlay_rect[2]) * 0.5,
+                f64::from(overlay_rect[3]) * 0.5,
+            ))
         } else if hold_position {
             self.cursors
                 .get(&event.agent_id)
@@ -441,7 +445,9 @@ impl SwarmSceneState {
                         .handoff_from
                         .map(|[hx, hy]| resolve_point(event.space, hx, hy, overlay_rect))
                 })
-                .unwrap_or_else(|| resolve_point(SwarmCursorSpace::WindowNormalized, 0.50, 0.30, overlay_rect))
+                .unwrap_or_else(|| {
+                    resolve_point(SwarmCursorSpace::WindowNormalized, 0.50, 0.30, overlay_rect)
+                })
         } else {
             resolve_point(event.space, event.x, event.y, overlay_rect)
         };
@@ -842,10 +848,14 @@ impl SwarmSceneState {
             // so the whole team gathers where the operation happens (never parked in the header).
             if cursor.merge_age.is_none()
                 && let Some(slot) = cursor.follow_slot
-                && let Some(&(px, py, pr)) = cursor.parent_id.as_deref().and_then(|pid| positions.get(pid))
+                && let Some(&(px, py, pr)) = cursor
+                    .parent_id
+                    .as_deref()
+                    .and_then(|pid| positions.get(pid))
             {
                 const ORBIT_ANGLES_DEG: [f32; 6] = [140.0, 40.0, 195.0, -15.0, 100.0, 80.0];
-                let base = ORBIT_ANGLES_DEG[usize::from(slot.saturating_sub(1)) % ORBIT_ANGLES_DEG.len()];
+                let base =
+                    ORBIT_ANGLES_DEG[usize::from(slot.saturating_sub(1)) % ORBIT_ANGLES_DEG.len()];
                 let wobble = (cursor.elapsed_secs * 0.9 + f32::from(slot)).sin() * 6.0;
                 let ang = (base + wobble).to_radians();
                 let dist = f64::from((pr * 2.7).max(34.0) + cursor.goop_radius);
@@ -980,21 +990,45 @@ impl SwarmSceneState {
             } else {
                 cursor.blink_timer = 0.0;
             }
-            let (goal_lx, goal_ly) = if let Some([lx, ly]) = cursor.look_at {
+            let (goal_lx, goal_ly) = if cursor.tool == SwarmCursorTool::Type {
+                // Rhythmic slight down-forward gaze while typing into an input field
+                let sway = (cursor.anim_phase * 2.4).sin() * 0.26;
+                if let Some([lx, ly]) = cursor.look_at {
+                    let ddx = lx - cursor.x as f32;
+                    let ddy = ly - cursor.y as f32;
+                    let len = ddx.hypot(ddy);
+                    if len > 12.0 {
+                        (ddx / len, (ddy / len).max(0.18))
+                    } else {
+                        (sway, 0.42)
+                    }
+                } else {
+                    (sway, 0.42)
+                }
+            } else if let Some([lx, ly]) = cursor.look_at
+                && (lx - cursor.x as f32).hypot(ly - cursor.y as f32) > 12.0
+            {
                 let ddx = lx - cursor.x as f32;
                 let ddy = ly - cursor.y as f32;
-                let len = ddx.hypot(ddy);
-                if len > 4.0 {
-                    (ddx / len, ddy / len)
-                } else {
-                    (0.0, 0.0)
-                }
+                let len = ddx.hypot(ddy).max(1.0);
+                (ddx / len, ddy / len)
             } else {
                 let spd = (cursor.vx as f32).hypot(cursor.vy as f32);
                 if spd > 18.0 {
                     ((cursor.vx as f32) / spd, (cursor.vy as f32) / spd)
+                } else if let Some([mx, my]) = local_mouse {
+                    // Naturally track the live cursor when resting or observing in place!
+                    let ddx = mx - cursor.x as f32;
+                    let ddy = my - cursor.y as f32;
+                    let len = ddx.hypot(ddy);
+                    if len > 4.0 {
+                        let reach = (len / (160.0 * dpi_scale)).clamp(0.18, 1.0);
+                        ((ddx / len) * reach, (ddy / len) * reach)
+                    } else {
+                        (0.0, 0.08)
+                    }
                 } else {
-                    (0.0, 0.12)
+                    ((cursor.anim_phase * 0.45).sin() * 0.24, 0.12)
                 }
             };
             let gaze_blend = (dt_secs * 14.0).min(1.0);
@@ -1047,13 +1081,16 @@ impl SwarmSceneState {
                 (1.0 - (detail_age - 2.6) / 0.6).clamp(0.0, 1.0)
             };
 
-            // Human pointer proximity ghost-fade: smoothly turn translucent glass (18% alpha)
-            // whenever the user moves their mouse over/near Voxy or an agent pill!
-            let goal_hover_fade = if let Some([mx, my]) = local_mouse {
+            // Human pointer proximity ghost-fade: gently turn translucent glass (18% alpha)
+            // when the user hovers over a header-docked or idle companion (Mode B/C yield).
+            // Actively operating agents stay crisp and readable even when CUA places the OS
+            // cursor on the exact element they are clicking or dragging!
+            let allow_hover_ghost =
+                cursor.dock_slot.is_some() || cursor.mood == SwarmGoopMood::Idle;
+            let goal_hover_fade = if allow_hover_ghost && let Some([mx, my]) = local_mouse {
                 let cx = cursor.x as f32;
                 let cy = cursor.y as f32;
                 let body_dist = (mx - cx).hypot(my - cy);
-                // Also include the label pill region right below active companions
                 let pill_dx = (mx - cx).abs() - 64.0 * dpi_scale;
                 let pill_dy = (my - (cy + 34.0 * dpi_scale)).abs() - 20.0 * dpi_scale;
                 let pill_dist = if cursor.mood != SwarmGoopMood::Idle {
@@ -1385,5 +1422,39 @@ mod tests {
         assert!(c_idle.verb.is_none());
         assert!(c_idle.detail.is_none());
         assert!(c_idle.target_progress.is_none());
+    }
+
+    #[test]
+    fn eyes_track_cursor_and_active_operating_agent_stays_crisp_under_cursor() {
+        let mut scene = SwarmSceneState::default();
+        let t0 = Instant::now();
+        let bounds = [0, 0, 1200, 900];
+        let mut ev = base_event("blender-agent", 0.5, 0.5);
+        ev.mood = Some(SwarmGoopMood::Work);
+        ev.look_at = None;
+        scene.apply_event(ev, bounds, t0);
+
+        // Mouse to the right-bottom of the active agent: eyes must track toward (+x, +y)
+        for _ in 0..20 {
+            scene.step_interactive(0.016, t0, Some(bounds), 96, false, Some([850.0, 580.0]));
+        }
+        let c = scene.cursors.get("blender-agent").expect("active agent");
+        assert!(
+            c.look_dx > 0.35 && c.look_dy > 0.15,
+            "eyes must follow mouse cursor, got look=({}, {})",
+            c.look_dx,
+            c.look_dy
+        );
+
+        // Mouse directly on top of an actively operating non-docked agent: must stay crisp!
+        for _ in 0..20 {
+            scene.step_interactive(0.016, t0, Some(bounds), 96, false, Some([600.0, 450.0]));
+        }
+        let c2 = scene.cursors.get("blender-agent").expect("active agent");
+        assert!(
+            c2.opacity > 0.95,
+            "active operating agent must not ghost-fade under CUA cursor, got {}",
+            c2.opacity
+        );
     }
 }

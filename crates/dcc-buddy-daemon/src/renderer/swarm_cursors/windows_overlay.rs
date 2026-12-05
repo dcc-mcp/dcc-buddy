@@ -864,10 +864,8 @@ fn run_overlay_thread(
 
     let mut scene = SwarmSceneState::default();
     scene.apply_settings(config.initial_settings);
-    let init_dpi = unsafe {
-        GetDpiForWindow(if is_desktop_stage { hwnd } else { target_hwnd })
-    }
-    .max(96);
+    let init_dpi =
+        unsafe { GetDpiForWindow(if is_desktop_stage { hwnd } else { target_hwnd }) }.max(96);
     let init_scales = super::compute_adaptive_scales(
         init_dpi,
         surface.width,
@@ -889,6 +887,8 @@ fn run_overlay_thread(
     };
     let (init_pr, init_pg, init_pb) = scene.skin.primary_rgb();
     crate::renderer::platform::set_active_frame_accent_rgb(init_pr, init_pg, init_pb);
+    let mut border_rgb = [f32::from(init_pr), f32::from(init_pg), f32::from(init_pb)];
+    let mut border_seeded = false;
     let session_start = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_export = Instant::now() - Duration::from_secs(1);
@@ -974,10 +974,8 @@ fn run_overlay_thread(
 
         let dt = now.saturating_duration_since(last_tick).as_secs_f32();
         last_tick = now;
-        let cur_dpi = unsafe {
-            GetDpiForWindow(if is_desktop_stage { hwnd } else { target_hwnd })
-        }
-        .max(96);
+        let cur_dpi =
+            unsafe { GetDpiForWindow(if is_desktop_stage { hwnd } else { target_hwnd }) }.max(96);
         let local_mouse = query_local_mouse(bounds);
         scene.step_interactive(dt, now, Some(bounds), cur_dpi, is_maximized, local_mouse);
 
@@ -1058,8 +1056,7 @@ fn run_overlay_thread(
             .cursors
             .values()
             .any(|c| c.mood != dcc_buddy_protocol::skin::SwarmGoopMood::Idle);
-        let show_frame =
-            !is_desktop_stage && has_non_idle && scene.dock_mode != SwarmDockMode::Off;
+        let show_frame = !is_desktop_stage && has_non_idle && scene.dock_mode != SwarmDockMode::Off;
         let show_hud =
             active_count > 0 && matches!(scene.dock_mode, SwarmDockMode::Hud | SwarmDockMode::Feed);
         let show_dock = active_count > 0 && scene.dock_mode == SwarmDockMode::Feed && width >= 1100;
@@ -1179,7 +1176,9 @@ fn run_overlay_thread(
             canvas.clear_rects(&prev_dirty);
         }
 
-        // 0. Skin-colored breathing 4-edge target window border (slim micro-glow when maximized!)
+        // 0. Agent-colored breathing 4-edge target window border (slim micro-glow when maximized!).
+        // Follows the currently acting agent's role hue (e.g. orange LookDev, purple Maya Agent,
+        // red Animator, cyan Blender Agent) with smooth color transitions.
         if show_frame {
             let elapsed = session_start.elapsed();
             let raw_alpha = crate::renderer::breathing_frame_alpha(elapsed);
@@ -1196,18 +1195,50 @@ fn run_overlay_thread(
             } else {
                 ((26.0 * scale).round() as i32).clamp(12, 42)
             };
-            let mut primary = scene.skin.primary_rgb();
-            let secondary = scene.skin.secondary_rgb();
-            // If a single lead cursor is operating with a distinct custom/role color, harmonize gently
-            if active_count == 1
-                && let Some(only) = scene.cursors.values().next()
-            {
-                primary = (
-                    ((u16::from(primary.0) * 3 + u16::from(only.rgb.0)) / 4) as u8,
-                    ((u16::from(primary.1) * 3 + u16::from(only.rgb.1)) / 4) as u8,
-                    ((u16::from(primary.2) * 3 + u16::from(only.rgb.2)) / 4) as u8,
-                );
+            let acting_rgb = scene
+                .cursors
+                .values()
+                .filter(|c| {
+                    c.mood != dcc_buddy_protocol::skin::SwarmGoopMood::Idle && c.merge_age.is_none()
+                })
+                .max_by_key(|c| {
+                    let has_interaction = c.tool
+                        != dcc_buddy_protocol::skin::SwarmCursorTool::Pointer
+                        || c.highlight_rect.is_some();
+                    let is_active_child = c.parent_id.is_some();
+                    (
+                        u8::from(has_interaction),
+                        u8::from(is_active_child),
+                        c.last_event_at,
+                    )
+                })
+                .map(|c| c.rgb)
+                .unwrap_or_else(|| scene.skin.primary_rgb());
+            let target_rgb = [
+                f32::from(acting_rgb.0),
+                f32::from(acting_rgb.1),
+                f32::from(acting_rgb.2),
+            ];
+            if !border_seeded {
+                border_rgb = target_rgb;
+                border_seeded = true;
+            } else {
+                let lerp = (dt * 7.5).clamp(0.05, 1.0);
+                for ch in 0..3 {
+                    border_rgb[ch] += (target_rgb[ch] - border_rgb[ch]) * lerp;
+                }
             }
+            let primary = (
+                border_rgb[0].round().clamp(0.0, 255.0) as u8,
+                border_rgb[1].round().clamp(0.0, 255.0) as u8,
+                border_rgb[2].round().clamp(0.0, 255.0) as u8,
+            );
+            // Deep harmonized secondary shade derived from the acting agent's own hue
+            let secondary = (
+                (border_rgb[0] * 0.58).round().clamp(0.0, 255.0) as u8,
+                (border_rgb[1] * 0.54).round().clamp(0.0, 255.0) as u8,
+                (border_rgb[2] * 0.68).round().clamp(0.0, 255.0) as u8,
+            );
             canvas.draw_breathing_target_frame(thickness, outer_alpha, primary, secondary, wave);
         }
 
